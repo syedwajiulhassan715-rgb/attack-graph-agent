@@ -12,6 +12,7 @@ TASKS: dict[str, list[list[str]]] = {
     "setup": [["uv", "sync"]],
     "data": [["uv", "run", "python", "scripts/download_data.py"]],
     "inspect": [["uv", "run", "python", "scripts/inspect_graph.py"]],
+    "questions": [["uv", "run", "python", "-m", "kgagent.questions.generate"]],
     "test": [["uv", "run", "pytest", "-q"]],
     "lint": [
         ["uv", "run", "ruff", "check", "."],
@@ -19,8 +20,8 @@ TASKS: dict[str, list[list[str]]] = {
     ],
     "format": [["uv", "run", "ruff", "format", "."], ["uv", "run", "ruff", "check", "--fix", "."]],
 }
-NOT_YET = {"questions": 2, "gnn": 6, "eval": 7}
-ALL = ["setup", "data", "test"]
+NOT_YET = {"gnn": 6, "eval": 7}
+ALL = ["setup", "data", "questions", "test"]
 
 
 def run(target: str) -> None:

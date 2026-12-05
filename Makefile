@@ -10,7 +10,7 @@ inspect:
 	uv run python scripts/inspect_graph.py
 
 questions:
-	@echo "questions: arrives in milestone 2" && exit 1
+	uv run python -m kgagent.questions.generate
 
 gnn:
 	@echo "gnn: arrives in milestone 6" && exit 1
@@ -29,4 +29,4 @@ format:
 	uv run ruff format .
 	uv run ruff check --fix .
 
-all: setup data test
+all: setup data questions test
