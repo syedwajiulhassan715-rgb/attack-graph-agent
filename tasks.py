@@ -13,6 +13,7 @@ TASKS: dict[str, list[list[str]]] = {
     "data": [["uv", "run", "python", "scripts/download_data.py"]],
     "inspect": [["uv", "run", "python", "scripts/inspect_graph.py"]],
     "questions": [["uv", "run", "python", "-m", "kgagent.questions.generate"]],
+    "pilot": [["uv", "run", "python", "-m", "kgagent.eval.run", "--n", "50", "--tag", "pilot"]],
     "test": [["uv", "run", "pytest", "-q"]],
     "lint": [
         ["uv", "run", "ruff", "check", "."],

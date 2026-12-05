@@ -1,4 +1,4 @@
-.PHONY: setup data inspect questions gnn eval test lint format all
+.PHONY: setup data inspect questions pilot gnn eval test lint format all
 
 setup:
 	uv sync
@@ -11,6 +11,9 @@ inspect:
 
 questions:
 	uv run python -m kgagent.questions.generate
+
+pilot:
+	uv run python -m kgagent.eval.run --n 50 --tag pilot
 
 gnn:
 	@echo "gnn: arrives in milestone 6" && exit 1
