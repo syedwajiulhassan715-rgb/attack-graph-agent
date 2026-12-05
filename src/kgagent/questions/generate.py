@@ -1,0 +1,210 @@
+"""Generate templated questions with ground truth computed from the graph.
+
+Ground truth comes from the full graph. A question is `complete` if the agent's
+graph (held-out edges removed) reaches every answer, else `incomplete`.
+
+Usage: python -m kgagent.questions.generate
+"""
+
+from __future__ import annotations
+
+import random
+from collections import Counter
+from pathlib import Path
+
+import networkx as nx
+from pydantic import BaseModel
+
+from kgagent.agent.schema import Question, QuestionSet
+from kgagent.graph.build import build_graph_from_file
+from kgagent.graph.split import (
+    DEFAULT_FRACTION,
+    DEFAULT_SEED,
+    split_uses_edges,
+    write_heldout,
+)
+from kgagent.questions.templates import TEMPLATES, Template, follow_path
+
+MIN_ANSWERS = 1
+MAX_ANSWERS = 25
+SAMPLE_SEED = 0
+# Per template and per set; total is at most len(TEMPLATES) * 2 * this.
+PER_TEMPLATE_PER_SET = 90
+
+ROOT = Path(__file__).resolve().parents[3]
+DATA_DIR = ROOT / "data"
+BUNDLE_PATH = DATA_DIR / "enterprise-attack.json"
+QUESTIONS_PATH = DATA_DIR / "questions.jsonl"
+HELDOUT_PATH = DATA_DIR / "heldout.jsonl"
+SUMMARY_PATH = ROOT / "results" / "questions_summary.md"
+
+
+class GenerationStats(BaseModel):
+    """Per-template counts of how candidates were filtered."""
+
+    template: str
+    anchors: int = 0
+    empty: int = 0
+    too_many: int = 0
+    complete: int = 0
+    incomplete: int = 0
+
+
+def candidate_questions(
+    full_graph: nx.MultiDiGraph,
+    agent_graph: nx.MultiDiGraph,
+    templates: tuple[Template, ...] = TEMPLATES,
+    min_answers: int = MIN_ANSWERS,
+    max_answers: int = MAX_ANSWERS,
+) -> tuple[list[Question], list[GenerationStats]]:
+    """One question per (template, anchor) whose ground truth has an acceptable size."""
+    questions: list[Question] = []
+    all_stats: list[GenerationStats] = []
+    for template in templates:
+        stats = GenerationStats(template=template.name)
+        anchors = sorted(
+            n for n, d in full_graph.nodes(data=True) if d["type"] == template.anchor_type
+        )
+        for anchor in anchors:
+            stats.anchors += 1
+            truth = follow_path(full_graph, anchor, template.path)
+            if len(truth) < min_answers:
+                stats.empty += 1
+                continue
+            if len(truth) > max_answers:
+                stats.too_many += 1
+                continue
+            reachable = follow_path(agent_graph, anchor, template.path)
+            heldout_answers = truth - reachable
+            question_set: QuestionSet = "incomplete" if heldout_answers else "complete"
+            setattr(stats, question_set, getattr(stats, question_set) + 1)
+            node = full_graph.nodes[anchor]
+            questions.append(
+                Question(
+                    id=f"{template.name}--{node['external_id'] or anchor}",
+                    template=template.name,
+                    hops=template.hops,
+                    text=template.text.format(entity=node["name"]),
+                    entity=anchor,
+                    entity_name=node["name"],
+                    answer=sorted(truth),
+                    heldout_answers=sorted(heldout_answers),
+                    set=question_set,
+                )
+            )
+        all_stats.append(stats)
+    return questions, all_stats
+
+
+def sample_questions(
+    questions: list[Question],
+    per_template_per_set: int = PER_TEMPLATE_PER_SET,
+    seed: int = SAMPLE_SEED,
+) -> list[Question]:
+    """Take up to `per_template_per_set` questions per (template, set), seeded.
+
+    Balancing keeps every template and both sets represented, so per-hop and
+    per-set metrics are not dominated by whichever template has most anchors.
+    """
+    rng = random.Random(seed)
+    groups: dict[tuple[str, str], list[Question]] = {}
+    for q in sorted(questions, key=lambda q: q.id):
+        groups.setdefault((q.template, q.set), []).append(q)
+    sampled: list[Question] = []
+    for key in sorted(groups):
+        pool = groups[key]
+        sampled.extend(
+            pool if len(pool) <= per_template_per_set else rng.sample(pool, per_template_per_set)
+        )
+    return sorted(sampled, key=lambda q: (q.hops, q.template, q.set, q.id))
+
+
+def write_questions(questions: list[Question], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        for q in questions:
+            f.write(q.model_dump_json() + "\n")
+
+
+def read_questions(path: Path) -> list[Question]:
+    with path.open(encoding="utf-8") as f:
+        return [Question.model_validate_json(line) for line in f if line.strip()]
+
+
+def summary_markdown(
+    stats: list[GenerationStats], sampled: list[Question], n_uses: int, n_heldout: int
+) -> str:
+    templates = {t.name: t for t in TEMPLATES}
+    lines = [
+        "# Question sets",
+        "",
+        "Generated by `make questions`. Do not edit by hand.",
+        "",
+        f"Held-out split: {n_heldout} of {n_uses} `uses` edges "
+        f"(fraction {DEFAULT_FRACTION}, seed {DEFAULT_SEED}).",
+        f"Answer-set size filter: {MIN_ANSWERS} to {MAX_ANSWERS}. "
+        f"Sampling: up to {PER_TEMPLATE_PER_SET} per template and set (seed {SAMPLE_SEED}).",
+        "",
+        "## Candidates per template",
+        "",
+        "| template | hops | anchors | empty | >max | complete | incomplete |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for s in stats:
+        lines.append(
+            f"| {s.template} | {templates[s.template].hops} | {s.anchors} | {s.empty} | "
+            f"{s.too_many} | {s.complete} | {s.incomplete} |"
+        )
+    counts = Counter((q.template, q.set) for q in sampled)
+    sizes: dict[str, list[int]] = {}
+    heldout_share: dict[str, list[float]] = {}
+    for q in sampled:
+        sizes.setdefault(q.template, []).append(len(q.answer))
+        if q.set == "incomplete":
+            share = len(q.heldout_answers) / len(q.answer)
+            heldout_share.setdefault(q.template, []).append(share)
+    lines += [
+        "",
+        "## Sampled question set",
+        "",
+        "Held-out share: for incomplete questions, the mean fraction of the ground-truth",
+        "answers that are only reachable through a held-out edge (an upper bound on",
+        "missed recall for an agent that only uses its graph).",
+        "",
+        "| template | hops | complete | incomplete | mean answers | max answers | held-out share |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for t in TEMPLATES:
+        sz = sizes.get(t.name, [0])
+        hs = heldout_share.get(t.name, [0.0])
+        lines.append(
+            f"| {t.name} | {t.hops} | {counts[(t.name, 'complete')]} | "
+            f"{counts[(t.name, 'incomplete')]} | {sum(sz) / len(sz):.1f} | {max(sz)} | "
+            f"{sum(hs) / len(hs):.2f} |"
+        )
+    total_c = sum(1 for q in sampled if q.set == "complete")
+    lines.append(f"| **total** | | {total_c} | {len(sampled) - total_c} | | | |")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    if not BUNDLE_PATH.exists():
+        raise SystemExit("data/enterprise-attack.json missing. Run `make data` first.")
+    full_graph = build_graph_from_file(BUNDLE_PATH)
+    agent_graph, heldout = split_uses_edges(full_graph)
+    candidates, stats = candidate_questions(full_graph, agent_graph)
+    sampled = sample_questions(candidates)
+
+    write_heldout(heldout, HELDOUT_PATH)
+    write_questions(sampled, QUESTIONS_PATH)
+    n_uses = len(heldout) + sum(1 for *_, k in agent_graph.edges(keys=True) if k == "uses")
+    summary = summary_markdown(stats, sampled, n_uses, len(heldout))
+    SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SUMMARY_PATH.write_text(summary, encoding="utf-8", newline="\n")
+    print(summary)
+    print(f"Wrote {len(sampled)} questions to {QUESTIONS_PATH.relative_to(ROOT)}")
+    print(f"Wrote {len(heldout)} held-out edges to {HELDOUT_PATH.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()
