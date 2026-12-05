@@ -1,0 +1,1 @@
+Your last tool call was rejected ({error}). Only these tools exist: {tools}.

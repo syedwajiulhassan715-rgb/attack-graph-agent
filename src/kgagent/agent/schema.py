@@ -20,6 +20,32 @@ class Triple(BaseModel):
         return (self.head, self.relation, self.tail)
 
 
+class LLMAnswer(BaseModel):
+    """The structured final output the LLM must produce, using ATT&CK IDs (e.g. G0016, T1566).
+
+    LLMs know ATT&CK IDs but not STIX UUIDs, so the model-facing contract uses
+    ATT&CK IDs. `to_agent_answer` maps them to STIX IDs deterministically.
+    """
+
+    answer: list[str]
+    evidence: list[Triple]
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str = Field(max_length=2000)
+
+
+class AgentAnswer(BaseModel):
+    """The agent's answer in graph terms: STIX IDs throughout.
+
+    IDs the model wrote that do not exist in the graph are kept verbatim (never
+    repaired), so they count as wrong answers / unsupported triples downstream.
+    """
+
+    answer: list[str]
+    evidence: list[Triple]
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str
+
+
 QuestionSet = Literal["complete", "incomplete"]
 
 

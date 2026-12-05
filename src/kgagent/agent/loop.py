@@ -1,0 +1,304 @@
+"""Agent loops: B1 (graph tools) and B0 (closed-book), both ending in a structured answer.
+
+The model submits its answer by calling the `final_answer` tool. The arguments must
+validate against `LLMAnswer`; an invalid answer gets exactly one re-ask, then the
+run counts as a failure. Nothing is repaired silently.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+from kgagent.agent.llm import ChatClient, LLMResponse, Message
+from kgagent.agent.schema import AgentAnswer, LLMAnswer, Question, Triple
+from kgagent.graph.tools import TOOL_SPECS, GraphTools
+
+PROMPT_DIR = Path(__file__).parent / "prompts"
+MAX_TOOL_CALLS = 12
+# Hard stop on LLM round trips, so a model that keeps chatting cannot loop forever.
+MAX_LLM_CALLS = MAX_TOOL_CALLS + 4
+FINAL_ANSWER = "final_answer"
+
+Baseline = Literal["B0", "B1"]
+Failure = Literal["invalid_output", "no_final_answer"]
+
+FINAL_ANSWER_SPEC: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": FINAL_ANSWER,
+        "description": "Submit the final answer. Call exactly once, at the end.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "answer": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "ATT&CK IDs of all entities that answer the question.",
+                },
+                "evidence": {
+                    "type": "array",
+                    "description": "Triples (graph direction) linking the question entity "
+                    "to each answer.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "head": {"type": "string"},
+                            "relation": {"type": "string"},
+                            "tail": {"type": "string"},
+                        },
+                        "required": ["head", "relation", "tail"],
+                    },
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "description": "Probability that the answer set is exactly right.",
+                },
+                "reasoning": {"type": "string", "description": "One or two sentences."},
+            },
+            "required": ["answer", "evidence", "confidence", "reasoning"],
+        },
+    },
+}
+FORCE_FINAL: dict[str, Any] = {"type": "function", "function": {"name": FINAL_ANSWER}}
+
+
+class ToolCallRecord(BaseModel):
+    name: str
+    arguments: dict[str, Any] | str
+    n_results: int | None = None
+    error: str | None = None
+
+
+class AgentRun(BaseModel):
+    """Everything about one (question, baseline) run, for evaluation and debugging."""
+
+    question_id: str
+    baseline: Baseline
+    model: str
+    prompt_hash: str
+    answer: AgentAnswer | None = None
+    raw_answer: LLMAnswer | None = None
+    failure: Failure | None = None
+    failure_detail: str | None = None
+    reasked: bool = False
+    n_llm_calls: int = 0
+    n_tool_calls: int = 0
+    n_rejected_tool_calls: int = 0  # provider rejected a malformed/unknown tool call
+    tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cache_hits: int = 0
+    latency_s: float = 0.0
+
+
+def load_prompt(name: str) -> str:
+    return (PROMPT_DIR / f"{name}.txt").read_text(encoding="utf-8")
+
+
+def prompt_hash(baseline: Baseline) -> str:
+    """Hash of everything that defines the prompt for a baseline (texts + tool specs)."""
+    system = "system_graph" if baseline == "B1" else "system_closed_book"
+    tools = [*TOOL_SPECS, FINAL_ANSWER_SPEC] if baseline == "B1" else [FINAL_ANSWER_SPEC]
+    texts = [load_prompt(name) for name in (system, "user", "reask", "nudge", "tool_rejected")]
+    parts = [*texts, json.dumps(tools)]
+    return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def to_agent_answer(raw: LLMAnswer, tools: GraphTools) -> AgentAnswer:
+    """Map ATT&CK IDs to STIX IDs. Unknown IDs are kept verbatim, never repaired."""
+
+    def stix(ext: str) -> str:
+        return tools.to_stix(ext) or ext
+
+    return AgentAnswer(
+        answer=sorted({stix(a) for a in raw.answer}),
+        evidence=[
+            Triple(head=stix(t.head), relation=t.relation.strip(), tail=stix(t.tail))
+            for t in raw.evidence
+        ],
+        confidence=raw.confidence,
+        reasoning=raw.reasoning,
+    )
+
+
+def parse_final_answer(arguments: str) -> tuple[LLMAnswer | None, str | None]:
+    """Validate final_answer arguments. Returns (answer, None) or (None, error)."""
+    try:
+        return LLMAnswer.model_validate_json(arguments), None
+    except ValidationError as exc:
+        errors = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc']) or 'arguments'}: {e['msg']}"
+            for e in exc.errors()[:5]
+        )
+        return None, errors
+
+
+def _count_results(result: dict[str, Any]) -> int | None:
+    for key in ("n_triples", "n_results", "n_matches"):
+        if key in result:
+            return int(result[key])
+    return None
+
+
+class _Conversation:
+    """Bookkeeping shared by both loops."""
+
+    def __init__(self, client: ChatClient, run: AgentRun, messages: list[Message]) -> None:
+        self.client = client
+        self.run = run
+        self.messages = messages
+
+    def ask(self, tools: list[dict[str, Any]], tool_choice: str | dict[str, Any]) -> LLMResponse:
+        response = self.client.chat(self.messages, tools=tools, tool_choice=tool_choice)
+        self.run.n_llm_calls += 1
+        if response.finish_reason == "tool_error":
+            # The provider rejected the model's tool call; nothing to append. Tell the
+            # model what went wrong so the next request differs (temperature 0).
+            self.run.n_rejected_tool_calls += 1
+            names = [t["function"]["name"] for t in tools]
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": load_prompt("tool_rejected")
+                    .format(error=response.error, tools=", ".join(names))
+                    .strip(),
+                }
+            )
+        else:
+            self.messages.append(response.message)
+        self.run.prompt_tokens += response.prompt_tokens
+        self.run.completion_tokens += response.completion_tokens
+        self.run.cache_hits += int(response.cache_hit)
+        self.run.latency_s += response.latency_s
+        return response
+
+    def tool_result(self, call_id: str, content: dict[str, Any] | str) -> None:
+        text = content if isinstance(content, str) else json.dumps(content, separators=(",", ":"))
+        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
+
+    def handle_final(self, call: dict[str, Any], tools: GraphTools) -> bool:
+        """Process a final_answer call. True if the run is finished (success or failure)."""
+        raw, error = parse_final_answer(call["function"]["arguments"])
+        if raw is not None:
+            self.run.raw_answer = raw
+            self.run.answer = to_agent_answer(raw, tools)
+            return True
+        if self.run.reasked:
+            self.run.failure, self.run.failure_detail = "invalid_output", error
+            return True
+        self.run.reasked = True
+        self.tool_result(call["id"], load_prompt("reask").format(error=error))
+        return False
+
+
+def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -> AgentRun:
+    """B1: tool-calling loop over the agent graph."""
+    run = AgentRun(
+        question_id=question.id, baseline="B1", model=client.model, prompt_hash=prompt_hash("B1")
+    )
+    convo = _Conversation(
+        client,
+        run,
+        [
+            {"role": "system", "content": load_prompt("system_graph")},
+            {"role": "user", "content": load_prompt("user").format(question=question.text)},
+        ],
+    )
+    all_tools = [*TOOL_SPECS, FINAL_ANSWER_SPEC]
+    force_final = False
+
+    while run.n_llm_calls < MAX_LLM_CALLS:
+        open_tools = run.n_tool_calls < MAX_TOOL_CALLS and not force_final
+        response = convo.ask(
+            all_tools if open_tools else [FINAL_ANSWER_SPEC],
+            "auto" if open_tools else FORCE_FINAL,
+        )
+        if response.finish_reason == "tool_error":
+            continue
+        calls = response.message.get("tool_calls") or []
+        if not calls:
+            # Plain text instead of a tool call: an invalid final output. The one
+            # re-ask forces the final_answer tool.
+            if run.reasked:
+                run.failure, run.failure_detail = "invalid_output", "no tool call"
+                return run
+            run.reasked = True
+            force_final = True
+            convo.messages.append({"role": "user", "content": load_prompt("nudge").strip()})
+            continue
+        for call in calls:
+            name = call["function"]["name"]
+            if name == FINAL_ANSWER:
+                if convo.handle_final(call, tools):
+                    return run
+                continue
+            arguments: dict[str, Any] | str
+            try:
+                arguments = json.loads(call["function"]["arguments"] or "{}")
+            except json.JSONDecodeError:
+                arguments = call["function"]["arguments"]
+            if run.n_tool_calls >= MAX_TOOL_CALLS:
+                result: dict[str, Any] = {"error": "tool budget exhausted; call final_answer"}
+            elif isinstance(arguments, dict):
+                result = tools.call(name, arguments)
+                run.n_tool_calls += 1
+            else:
+                result = {"error": "arguments are not valid JSON"}
+                run.n_tool_calls += 1
+            run.tool_calls.append(
+                ToolCallRecord(
+                    name=name,
+                    arguments=arguments,
+                    n_results=_count_results(result),
+                    error=result.get("error"),
+                )
+            )
+            convo.tool_result(call["id"], result)
+
+    run.failure = "no_final_answer"
+    run.failure_detail = f"no valid final_answer within {MAX_LLM_CALLS} LLM calls"
+    return run
+
+
+def run_closed_book(question: Question, tools: GraphTools, client: ChatClient) -> AgentRun:
+    """B0: no graph access. `tools` is used only to map ATT&CK IDs to STIX IDs."""
+    run = AgentRun(
+        question_id=question.id, baseline="B0", model=client.model, prompt_hash=prompt_hash("B0")
+    )
+    convo = _Conversation(
+        client,
+        run,
+        [
+            {"role": "system", "content": load_prompt("system_closed_book")},
+            {"role": "user", "content": load_prompt("user").format(question=question.text)},
+        ],
+    )
+    for _ in range(2):  # first attempt + one re-ask
+        response = convo.ask([FINAL_ANSWER_SPEC], FORCE_FINAL)
+        if response.finish_reason == "tool_error":
+            run.failure_detail = response.error
+            run.reasked = True
+            continue
+        calls = response.message.get("tool_calls") or []
+        if not calls:
+            run.failure, run.failure_detail = "invalid_output", "no tool call"
+            return run
+        if convo.handle_final(calls[0], tools):
+            return run
+    run.failure = run.failure or "invalid_output"
+    return run
+
+
+def run_baseline(
+    baseline: Baseline, question: Question, tools: GraphTools, client: ChatClient
+) -> AgentRun:
+    if baseline == "B1":
+        return run_graph_agent(question, tools, client)
+    return run_closed_book(question, tools, client)
