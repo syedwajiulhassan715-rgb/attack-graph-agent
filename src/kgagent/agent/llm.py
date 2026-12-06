@@ -1,4 +1,4 @@
-"""OpenAI-compatible chat client (Groq by default) with a deterministic disk cache.
+"""OpenAI-compatible chat client (OpenAI by default, Groq optional) with a deterministic disk cache.
 
 Every call is cached on disk under a hash of (model, messages, tools, tool_choice,
 temperature), so reruns are free and reproduce the same outputs.
@@ -19,8 +19,11 @@ from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CACHE_DIR = ROOT / ".cache" / "llm"
-DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_MODEL = "openai/gpt-oss-120b"
+DEFAULT_PROVIDER = "openai"
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_MODEL = "gpt-5.4-mini"  # the model behind the committed results
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 
 class Provider(BaseModel):
@@ -31,11 +34,11 @@ class Provider(BaseModel):
 
 # Select with KGAGENT_PROVIDER in .env; KGAGENT_MODEL / KGAGENT_BASE_URL override.
 PROVIDERS: dict[str, Provider] = {
-    "groq": Provider(
-        base_url=DEFAULT_BASE_URL, api_key_env="GROQ_API_KEY", default_model=DEFAULT_MODEL
-    ),
     "openai": Provider(
-        base_url="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY", default_model=None
+        base_url=DEFAULT_BASE_URL, api_key_env="OPENAI_API_KEY", default_model=DEFAULT_MODEL
+    ),
+    "groq": Provider(
+        base_url=GROQ_BASE_URL, api_key_env="GROQ_API_KEY", default_model=GROQ_DEFAULT_MODEL
     ),
 }
 RETRYABLE = (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError)
@@ -167,7 +170,7 @@ class OpenAICompatClient:
             if not self._api_key:
                 raise RuntimeError(
                     "No API key in .env for this provider "
-                    "(GROQ_API_KEY or OPENAI_API_KEY); cache miss."
+                    "(OPENAI_API_KEY or GROQ_API_KEY); cache miss."
                 )
             self._client = openai.OpenAI(
                 api_key=self._api_key,
@@ -258,12 +261,12 @@ def _retry_after(exc: Exception) -> float | None:
 def default_client(model: str | None = None) -> OpenAICompatClient:
     """Client configured from the environment / .env.
 
-    KGAGENT_PROVIDER (groq | openai, default groq) picks base URL and key variable;
+    KGAGENT_PROVIDER (openai | groq, default openai) picks base URL and key variable;
     KGAGENT_MODEL, KGAGENT_BASE_URL, KGAGENT_REASONING_EFFORT override, and
     KGAGENT_TEMPERATURE=none omits temperature for models that reject it.
     """
     load_dotenv(ROOT / ".env")
-    name = os.environ.get("KGAGENT_PROVIDER", "groq").lower()
+    name = os.environ.get("KGAGENT_PROVIDER", DEFAULT_PROVIDER).lower()
     if name not in PROVIDERS:
         raise ValueError(f"unknown KGAGENT_PROVIDER {name!r}; choose from {sorted(PROVIDERS)}")
     provider = PROVIDERS[name]

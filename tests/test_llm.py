@@ -66,7 +66,7 @@ def test_warm_cache_needs_no_api_key(tmp_path):
     warm.chat(messages)
     cold = OpenAICompatClient(model="m", api_key=None, cache=DiskCache(tmp_path))
     assert cold.chat(messages).cache_hit
-    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
         cold.chat([{"role": "user", "content": "new"}])
 
 
@@ -112,3 +112,16 @@ def test_other_bad_requests_still_raise(tmp_path):
     client._client = FailingSDK(_bad_request("context length exceeded", None))
     with pytest.raises(openai.BadRequestError):
         client.chat([{"role": "user", "content": "hi"}])
+
+
+def test_default_provider_is_openai_gpt_5_4_mini(monkeypatch):
+    import kgagent.agent.llm as llm
+
+    monkeypatch.setattr(llm, "load_dotenv", lambda *a, **k: None)
+    for var in ("KGAGENT_PROVIDER", "KGAGENT_MODEL", "KGAGENT_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    client = llm.default_client()
+    assert client.model == "gpt-5.4-mini"
+    assert client._base_url == "https://api.openai.com/v1"
+    monkeypatch.setenv("KGAGENT_PROVIDER", "groq")
+    assert llm.default_client().model == "openai/gpt-oss-120b"

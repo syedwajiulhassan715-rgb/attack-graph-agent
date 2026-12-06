@@ -79,7 +79,7 @@ src/kgagent/
   graph/split.py        # held-out edge split, seeded
   graph/tools.py        # find_entity, get_neighbors(node, relation, direction), get_node
   questions/generate.py # templates -> questions.jsonl with ground truth
-  agent/llm.py          # provider interface (OpenAI-compatible; Groq default), disk cache
+  agent/llm.py          # provider interface (OpenAI-compatible; OpenAI gpt-5.4-mini default, Groq optional), disk cache
   agent/loop.py         # tool-calling loop, max steps, structured final output
   agent/schema.py       # pydantic models: Question, Triple, AgentAnswer
   verify/verifier.py    # deterministic checks, returns structured failure reasons
@@ -131,7 +131,7 @@ make all         # everything above, end to end
 - Tests are mandatory for `graph/build.py`, `graph/split.py`, `questions/generate.py`, `verify/verifier.py` and `eval/metrics.py`. Use a tiny hand-written fixture graph (about 10 nodes) so the expected outputs can be checked by eye.
 - The verifier is the core claim of the project: test every failure mode (missing triple, broken chain, wrong relation, answer not reached by the chain, empty evidence).
 - Everything is seeded. Running `make all` twice must give identical tables when the LLM cache is warm.
-- Secrets only from `.env` (`GROQ_API_KEY`). Never commit `.env`, data downloads, caches or checkpoints.
+- Secrets only from `.env` (`OPENAI_API_KEY`; `GROQ_API_KEY` for the optional Groq provider). Never commit `.env`, data downloads, caches or checkpoints.
 - Ask before adding a new dependency.
 - Small, focused commits with plain messages.
 - **Git attribution: never add a `Co-Authored-By: Claude ...` trailer, a "Generated with Claude Code" line, or any other AI attribution to commit messages, PR titles, PR descriptions, code comments or the README. Commits are authored by the repo owner only.**
