@@ -1,0 +1,9 @@
+# Trace viewer for the agent. Start with `docker compose up -d jaeger`,
+# then open http://localhost:16686. Traces are kept in memory only.
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686" # web UI
+      - "4318:4318" # OTLP/HTTP (the agent exports here)
+      - "4317:4317" # OTLP/gRPC (unused by the agent, handy for other tools)

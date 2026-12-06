@@ -1,4 +1,4 @@
-.PHONY: setup data inspect questions pilot gnn eval test lint format all
+.PHONY: setup data inspect questions pilot jaeger gnn eval test lint format all
 
 setup:
 	uv sync
@@ -14,6 +14,10 @@ questions:
 
 pilot:
 	uv run python -m kgagent.eval.run --n 50 --tag pilot
+
+jaeger:
+	docker compose up -d jaeger
+	@echo "Jaeger UI: http://localhost:16686"
 
 gnn:
 	@echo "gnn: arrives in milestone 6" && exit 1
