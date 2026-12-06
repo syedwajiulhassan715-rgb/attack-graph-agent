@@ -16,6 +16,12 @@ TASKS: dict[str, list[list[str]]] = {
     "pilot": [["uv", "run", "python", "-m", "kgagent.eval.run", "--n", "50", "--tag", "pilot"]],
     "jaeger": [["docker", "compose", "up", "-d", "jaeger"]],
     "gnn": [["uv", "run", "python", "scripts/train_gnn.py"]],
+    "eval": [
+        ["uv", "run", "python", "-m", "kgagent.eval.run", "--all", "--tag", "full"],
+        ["uv", "run", "python", "-m", "kgagent.eval.invented", "--tag", "full"],
+        ["uv", "run", "python", "-m", "kgagent.eval.report", "--tag", "full"],
+        ["uv", "run", "python", "scripts/make_figures.py"],
+    ],
     "test": [["uv", "run", "pytest", "-q"]],
     "lint": [
         ["uv", "run", "ruff", "check", "."],
@@ -23,8 +29,8 @@ TASKS: dict[str, list[list[str]]] = {
     ],
     "format": [["uv", "run", "ruff", "format", "."], ["uv", "run", "ruff", "check", "--fix", "."]],
 }
-NOT_YET = {"eval": 7}
-ALL = ["setup", "data", "questions", "gnn", "test"]
+NOT_YET: dict[str, int] = {}
+ALL = ["setup", "data", "questions", "gnn", "eval", "test"]
 
 
 def run(target: str) -> None:

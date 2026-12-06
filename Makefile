@@ -23,7 +23,10 @@ gnn:
 	uv run python scripts/train_gnn.py
 
 eval:
-	@echo "eval: arrives in milestone 7" && exit 1
+	uv run python -m kgagent.eval.run --all --tag full
+	uv run python -m kgagent.eval.invented --tag full
+	uv run python -m kgagent.eval.report --tag full
+	uv run python scripts/make_figures.py
 
 test:
 	uv run pytest -q
@@ -36,4 +39,4 @@ format:
 	uv run ruff format .
 	uv run ruff check --fix .
 
-all: setup data questions gnn test
+all: setup data questions gnn eval test

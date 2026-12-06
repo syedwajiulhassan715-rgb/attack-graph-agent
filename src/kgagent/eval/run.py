@@ -2,6 +2,7 @@
 
 Usage:
   python -m kgagent.eval.run --baselines B0 B1 --n 50 --tag pilot
+  python -m kgagent.eval.run --all --tag full      # what `make eval` runs
 
 Raw rows go to results/raw/<tag>_<baseline>.jsonl (gitignored); the summary table
 goes to results/<tag>_summary.md. Reruns are free when the LLM cache is warm.
@@ -380,12 +381,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baselines", nargs="+", default=["B0", "B1"], choices=["B0", "B1"])
     parser.add_argument("--n", type=int, default=50, help="questions (stratified sample)")
+    parser.add_argument("--all", action="store_true", help="run every question (ignores --n)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--tag", default="pilot")
     parser.add_argument("--model", default=None)
     args = parser.parse_args()
 
-    questions = stratified_sample(read_questions(QUESTIONS_PATH), args.n, args.seed)
+    pool = read_questions(QUESTIONS_PATH)
+    questions = stratified_sample(pool, len(pool) if args.all else args.n, args.seed)
     client = default_client(args.model)
     if setup_tracing():
         print("tracing: exporting spans (Jaeger UI at http://localhost:16686)", flush=True)
