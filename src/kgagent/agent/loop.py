@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, ValidationError
 from kgagent.agent.llm import ChatClient, LLMResponse, Message
 from kgagent.agent.schema import AgentAnswer, LLMAnswer, Question, Triple
 from kgagent.graph.tools import TOOL_SPECS, GraphTools
+from kgagent.tracing.otel import mark_error, set_attributes, span
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 MAX_TOOL_CALLS = 12
@@ -156,7 +157,33 @@ class _Conversation:
         self.messages = messages
 
     def ask(self, tools: list[dict[str, Any]], tool_choice: str | dict[str, Any]) -> LLMResponse:
-        response = self.client.chat(self.messages, tools=tools, tool_choice=tool_choice)
+        with span(
+            "llm.chat",
+            {
+                "gen_ai.request.model": self.client.model,
+                "llm.n_messages": len(self.messages),
+                "llm.tools_offered": [t["function"]["name"] for t in tools],
+                "llm.tool_choice": tool_choice if isinstance(tool_choice, str) else "required",
+            },
+        ) as current:
+            response = self.client.chat(self.messages, tools=tools, tool_choice=tool_choice)
+            calls = response.message.get("tool_calls") or []
+            set_attributes(
+                current,
+                {
+                    "gen_ai.response.model": response.model,
+                    "gen_ai.response.finish_reasons": [response.finish_reason or "none"],
+                    "gen_ai.usage.input_tokens": response.prompt_tokens,
+                    "gen_ai.usage.output_tokens": response.completion_tokens,
+                    "llm.cache_hit": response.cache_hit,
+                    "llm.latency_s": round(response.latency_s, 3),
+                    "llm.tool_calls": [c["function"]["name"] for c in calls],
+                    "llm.content": response.message.get("content"),
+                    "llm.error": response.error,
+                },
+            )
+            if response.error:
+                mark_error(current, "provider rejected the model's tool call")
         self.run.n_llm_calls += 1
         if response.finish_reason == "tool_error":
             # The provider rejected the model's tool call; nothing to append. Tell the
@@ -185,7 +212,21 @@ class _Conversation:
 
     def handle_final(self, call: dict[str, Any], tools: GraphTools) -> bool:
         """Process a final_answer call. True if the run is finished (success or failure)."""
-        raw, error = parse_final_answer(call["function"]["arguments"])
+        with span("agent.final_answer") as current:
+            raw, error = parse_final_answer(call["function"]["arguments"])
+            set_attributes(
+                current,
+                {
+                    "final.valid": raw is not None,
+                    "final.validation_error": error,
+                    "final.reask": error is not None and not self.run.reasked,
+                    "final.n_answers": len(raw.answer) if raw else None,
+                    "final.n_evidence": len(raw.evidence) if raw else None,
+                    "final.confidence": raw.confidence if raw else None,
+                },
+            )
+            if error is not None:
+                mark_error(current, "final_answer failed schema validation")
         if raw is not None:
             self.run.raw_answer = raw
             self.run.answer = to_agent_answer(raw, tools)
@@ -196,6 +237,46 @@ class _Conversation:
         self.run.reasked = True
         self.tool_result(call["id"], load_prompt("reask").format(error=error))
         return False
+
+
+def _run_tool(convo: _Conversation, tools: GraphTools, call: dict[str, Any]) -> None:
+    """Execute one graph tool call (within budget) and append its result."""
+    run = convo.run
+    name = call["function"]["name"]
+    with span(f"tool.{name}", {"tool.name": name, "tool.call_id": call["id"]}) as current:
+        arguments: dict[str, Any] | str
+        try:
+            arguments = json.loads(call["function"]["arguments"] or "{}")
+        except json.JSONDecodeError:
+            arguments = call["function"]["arguments"]
+        if run.n_tool_calls >= MAX_TOOL_CALLS:
+            result: dict[str, Any] = {"error": "tool budget exhausted; call final_answer"}
+        elif isinstance(arguments, dict):
+            result = tools.call(name, arguments)
+            run.n_tool_calls += 1
+        else:
+            result = {"error": "arguments are not valid JSON"}
+            run.n_tool_calls += 1
+        record = ToolCallRecord(
+            name=name,
+            arguments=arguments,
+            n_results=_count_results(result),
+            error=result.get("error"),
+        )
+        set_attributes(
+            current,
+            {
+                "tool.arguments": arguments,
+                "tool.n_results": record.n_results,
+                "tool.error": record.error,
+                "tool.budget_used": run.n_tool_calls,
+                "tool.result": result,  # JSON, truncated to MAX_ATTRIBUTE_CHARS
+            },
+        )
+        if record.error:
+            mark_error(current, record.error)
+    run.tool_calls.append(record)
+    convo.tool_result(call["id"], result)
 
 
 def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -> AgentRun:
@@ -216,51 +297,31 @@ def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -
 
     while run.n_llm_calls < MAX_LLM_CALLS:
         open_tools = run.n_tool_calls < MAX_TOOL_CALLS and not force_final
-        response = convo.ask(
-            all_tools if open_tools else [FINAL_ANSWER_SPEC],
-            "auto" if open_tools else FORCE_FINAL,
-        )
-        if response.finish_reason == "tool_error":
-            continue
-        calls = response.message.get("tool_calls") or []
-        if not calls:
-            # Plain text instead of a tool call: an invalid final output. The one
-            # re-ask forces the final_answer tool.
-            if run.reasked:
-                run.failure, run.failure_detail = "invalid_output", "no tool call"
-                return run
-            run.reasked = True
-            force_final = True
-            convo.messages.append({"role": "user", "content": load_prompt("nudge").strip()})
-            continue
-        for call in calls:
-            name = call["function"]["name"]
-            if name == FINAL_ANSWER:
-                if convo.handle_final(call, tools):
-                    return run
-                continue
-            arguments: dict[str, Any] | str
-            try:
-                arguments = json.loads(call["function"]["arguments"] or "{}")
-            except json.JSONDecodeError:
-                arguments = call["function"]["arguments"]
-            if run.n_tool_calls >= MAX_TOOL_CALLS:
-                result: dict[str, Any] = {"error": "tool budget exhausted; call final_answer"}
-            elif isinstance(arguments, dict):
-                result = tools.call(name, arguments)
-                run.n_tool_calls += 1
-            else:
-                result = {"error": "arguments are not valid JSON"}
-                run.n_tool_calls += 1
-            run.tool_calls.append(
-                ToolCallRecord(
-                    name=name,
-                    arguments=arguments,
-                    n_results=_count_results(result),
-                    error=result.get("error"),
-                )
+        with span("agent.step", {"step": run.n_llm_calls + 1, "step.forced_final": not open_tools}):
+            response = convo.ask(
+                all_tools if open_tools else [FINAL_ANSWER_SPEC],
+                "auto" if open_tools else FORCE_FINAL,
             )
-            convo.tool_result(call["id"], result)
+            if response.finish_reason == "tool_error":
+                continue
+            calls = response.message.get("tool_calls") or []
+            if not calls:
+                # Plain text instead of a tool call: an invalid final output. The one
+                # re-ask forces the final_answer tool.
+                if run.reasked:
+                    run.failure, run.failure_detail = "invalid_output", "no tool call"
+                    return run
+                run.reasked = True
+                force_final = True
+                convo.messages.append({"role": "user", "content": load_prompt("nudge").strip()})
+                continue
+            for call in calls:
+                name = call["function"]["name"]
+                if name == FINAL_ANSWER:
+                    if convo.handle_final(call, tools):
+                        return run
+                    continue
+                _run_tool(convo, tools, call)
 
     run.failure = "no_final_answer"
     run.failure_detail = f"no valid final_answer within {MAX_LLM_CALLS} LLM calls"
@@ -280,18 +341,19 @@ def run_closed_book(question: Question, tools: GraphTools, client: ChatClient) -
             {"role": "user", "content": load_prompt("user").format(question=question.text)},
         ],
     )
-    for _ in range(2):  # first attempt + one re-ask
-        response = convo.ask([FINAL_ANSWER_SPEC], FORCE_FINAL)
-        if response.finish_reason == "tool_error":
-            run.failure_detail = response.error
-            run.reasked = True
-            continue
-        calls = response.message.get("tool_calls") or []
-        if not calls:
-            run.failure, run.failure_detail = "invalid_output", "no tool call"
-            return run
-        if convo.handle_final(calls[0], tools):
-            return run
+    for attempt in range(2):  # first attempt + one re-ask
+        with span("agent.step", {"step": attempt + 1, "step.forced_final": True}):
+            response = convo.ask([FINAL_ANSWER_SPEC], FORCE_FINAL)
+            if response.finish_reason == "tool_error":
+                run.failure_detail = response.error
+                run.reasked = True
+                continue
+            calls = response.message.get("tool_calls") or []
+            if not calls:
+                run.failure, run.failure_detail = "invalid_output", "no tool call"
+                return run
+            if convo.handle_final(calls[0], tools):
+                return run
     run.failure = run.failure or "invalid_output"
     return run
 

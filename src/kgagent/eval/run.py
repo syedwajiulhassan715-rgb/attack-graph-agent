@@ -25,7 +25,8 @@ from kgagent.graph.build import build_graph_from_file
 from kgagent.graph.split import split_uses_edges
 from kgagent.graph.tools import GraphTools
 from kgagent.questions.generate import BUNDLE_PATH, QUESTIONS_PATH, read_questions
-from kgagent.verify.verifier import FailureCode, verify
+from kgagent.tracing.otel import mark_error, set_attributes, setup_tracing, shutdown_tracing, span
+from kgagent.verify.verifier import FailureCode, VerificationResult, verify
 
 ROOT = Path(__file__).resolve().parents[3]
 RESULTS_DIR = ROOT / "results"
@@ -88,7 +89,7 @@ def score_run(
     evidence = run.answer.evidence if run.answer else []
     invented = [t for t in evidence if not agent_graph.has_edge(t.head, t.tail, key=t.relation)]
     scores = set_scores(predicted, question.answer)
-    verification = verify(question, run.answer, agent_graph) if run.answer else None
+    verification = traced_verify(question, run, agent_graph)
     return RunRecord(
         question_id=question.id,
         template=question.template,
@@ -120,6 +121,90 @@ def score_run(
     )
 
 
+def traced_verify(
+    question: Question, run: AgentRun, agent_graph: nx.MultiDiGraph
+) -> VerificationResult | None:
+    """Run the verifier in its own span. None when the run produced no answer."""
+    if run.answer is None:
+        return None
+    with span("verify", {"verify.n_answers": len(run.answer.answer)}) as current:
+        result = verify(question, run.answer, agent_graph)
+        set_attributes(
+            current,
+            {
+                "verify.passed": result.passed,
+                "verify.codes": result.codes,
+                "verify.reasons": [f"{r.code.value}: {r.detail}" for r in result.reasons],
+                "verify.n_triples": result.n_triples,
+                "verify.n_missing_triples": len(result.missing_triples),
+                "verify.n_reached_answers": len(result.reached_answers),
+                "verify.n_unreached_answers": len(result.unreached_answers),
+            },
+        )
+        if not result.passed:
+            mark_error(current, "verification failed: " + ", ".join(result.codes))
+    return result
+
+
+def answer_question(
+    baseline: Baseline,
+    question: Question,
+    tools: GraphTools,
+    client: ChatClient,
+    agent_graph: nx.MultiDiGraph,
+    heldout: set[tuple],
+) -> RunRecord:
+    """Run and score one (question, baseline) pair under a single root span."""
+    with span(
+        "answer_question",
+        {
+            "question.id": question.id,
+            "question.text": question.text,
+            "template": question.template,
+            "hops": question.hops,
+            "set": question.set,
+            "baseline": baseline,
+            "model": client.model,
+        },
+    ) as root:
+        run = run_baseline(baseline, question, tools, client)
+        record = score_run(question, run, agent_graph, heldout)
+
+        def ext(stix_id: str) -> str:
+            # Answers may contain invented IDs that are not in the graph.
+            return tools.to_external(stix_id) if stix_id in agent_graph else stix_id
+
+        evidence = run.answer.evidence if run.answer else []
+        set_attributes(
+            root,
+            {
+                "prompt_hash": record.prompt_hash,
+                "answer": [ext(a) for a in record.predicted],
+                "gold": [ext(a) for a in record.gold],
+                "evidence": [f"{ext(t.head)} -{t.relation}-> {ext(t.tail)}" for t in evidence],
+                "confidence": record.confidence,
+                "reasoning": run.answer.reasoning if run.answer else None,
+                "failure": record.failure,
+                "failure_detail": run.failure_detail,
+                "eval.precision": record.precision,
+                "eval.recall": record.recall,
+                "eval.f1": record.f1,
+                "eval.exact_match": record.exact_match,
+                "eval.n_invented": record.n_invented,
+                "eval.n_invented_heldout": record.n_invented_heldout,
+                "verify.passed": record.verify_passed,
+                "n_tool_calls": record.n_tool_calls,
+                "n_llm_calls": record.n_llm_calls,
+                "cache_hits": record.cache_hits,
+                "gen_ai.usage.input_tokens": record.prompt_tokens,
+                "gen_ai.usage.output_tokens": record.completion_tokens,
+            },
+        )
+        if record.failure:
+            mark_error(root, f"{record.failure}: {run.failure_detail}")
+    return record
+
+
 def run_eval(
     questions: Sequence[Question],
     baselines: Sequence[Baseline],
@@ -137,8 +222,7 @@ def run_eval(
         path = RAW_DIR / f"{tag}_{baseline}.jsonl"
         with path.open("w", encoding="utf-8", newline="\n") as f:
             for i, question in enumerate(questions, 1):
-                run = run_baseline(baseline, question, tools, client)
-                record = score_run(question, run, agent_graph, heldout)
+                record = answer_question(baseline, question, tools, client, agent_graph, heldout)
                 f.write(record.model_dump_json() + "\n")
                 f.flush()
                 records.append(record)
@@ -303,7 +387,12 @@ def main() -> None:
 
     questions = stratified_sample(read_questions(QUESTIONS_PATH), args.n, args.seed)
     client = default_client(args.model)
-    records = run_eval(questions, args.baselines, client, args.tag)
+    if setup_tracing():
+        print("tracing: exporting spans (Jaeger UI at http://localhost:16686)", flush=True)
+    try:
+        records = run_eval(questions, args.baselines, client, args.tag)
+    finally:
+        shutdown_tracing()
     summary = summary_markdown(records, args.tag, client.model)
     out = RESULTS_DIR / f"{args.tag}_summary.md"
     out.write_text(summary, encoding="utf-8", newline="\n")
