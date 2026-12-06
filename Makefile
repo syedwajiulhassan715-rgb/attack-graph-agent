@@ -20,7 +20,7 @@ jaeger:
 	@echo "Jaeger UI: http://localhost:16686"
 
 gnn:
-	@echo "gnn: arrives in milestone 6" && exit 1
+	uv run python scripts/train_gnn.py
 
 eval:
 	@echo "eval: arrives in milestone 7" && exit 1
@@ -36,4 +36,4 @@ format:
 	uv run ruff format .
 	uv run ruff check --fix .
 
-all: setup data questions test
+all: setup data questions gnn test
