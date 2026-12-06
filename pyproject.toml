@@ -13,6 +13,8 @@ dependencies = [
     "opentelemetry-sdk>=1.46.1",
     "pydantic>=2.7",
     "python-dotenv>=1.2.4",
+    "torch>=2.15.0",
+    "torch-geometric>=2.8.1",
 ]
 
 [dependency-groups]
@@ -43,3 +45,14 @@ ignore = ["ANN401"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# PyG still calls the deprecated torch.jit.script at import time.
+filterwarnings = ["ignore:`torch.jit.script` is deprecated:FutureWarning"]
+
+# CPU-only PyTorch wheels (about 200 MB instead of the CUDA build's 2.5 GB).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
