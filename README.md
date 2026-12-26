@@ -9,10 +9,12 @@ step is traced with **OpenTelemetry** in Jaeger.
 **Research question:** when a graph-grounded agent is wrong, does it know? And can graph-based
 verification catch what the agent's own confidence misses?
 
-**Short answer:** the agent's confidence is no better than chance at telling exact answers from
-wrong ones. The verifier catches every answer that names a wrong entity, but most of the
-agent's errors are *omissions* (missing answers), which no evidence check can see, and it
-rejects many correct answers whose evidence is incomplete. Numbers below.
+**Short answer:** partly. Measured against the full ground truth, the agent's confidence is no
+better than chance, but most of those "errors" are answers that needed an edge hidden from the
+agent. Measured against what its own graph supports, confidence is a useful but weak signal and
+the verifier is a clearly better one. The price is that the verifier also rejects many correct
+answers whose evidence is incomplete. Neither can tell when the graph itself has a gap. Numbers
+below.
 
 ## How it works
 
@@ -69,10 +71,14 @@ flowchart LR
 ### Headline
 
 > On k-hop questions, agent confidence separates right from wrong answers with AUROC = 0.51, while the verifier catches 100% of unsupported answers at 33% false-alarm rate.
+>
+> Judged only on what its own graph supports, confidence reaches AUROC = 0.73 and the verifier 0.85.
 
-Right = exact match with the ground-truth answer set (B1, answered questions). Unsupported = the answer names at least one entity that is not a true answer; the verifier catches an answer when its evidence fails a check; a false alarm is a failed check on an answer with no wrong entity.
+First sentence: right = exact match with the ground-truth answer set (B1, answered questions). Unsupported = the answer names at least one entity that is not a true answer; the verifier catches an answer when its evidence fails a check; a false alarm is a failed check on an answer with no wrong entity.
 
-Read with: the two halves use different definitions of wrong. On the same target (no wrong entity) confidence reaches AUROC 0.79 and verifier pass 0.84. Most B1 errors are omissions (a missing answer, often one that needs a held-out edge), and those the verifier cannot see: it catches 39% of all non-exact answers at 34% false alarms. Only 23 of 482 answered B1 questions name a wrong entity.
+Second sentence: right = the answer is exactly the set reachable in the agent's graph. This matters because 180 of the 220 non-exact answers are only missing entities that need a held-out edge, which the agent had no way to find. The other 40 are the agent's own mistakes. This definition was added after seeing the first results, so read it as an exploratory analysis.
+
+The two halves of the first sentence use different definitions of wrong. On the same target (no wrong entity) confidence reaches AUROC 0.79 and the verifier 0.84. Only 23 of 482 answered B1 questions name a wrong entity.
 
 ### Baselines
 
@@ -110,25 +116,28 @@ Answered: share of questions with a non-empty answer. Faithfulness: share of ans
 
 ### Silent failures: which signal knows when B1 is wrong?
 
-AUROC over answered questions (0.5 = chance). Signals: the agent's own confidence; verifier pass (0/1); GNN weakest-link score = lowest GNN probability among the cited triples. Targets: exact match, and no wrong entity in the answer.
+AUROC over answered questions (0.5 = chance). Signals: the agent's own confidence; verifier pass (0/1); GNN weakest-link score = lowest GNN probability among the cited triples. Targets: exact match with the ground truth; graph match (the answer is exactly what the agent's graph supports); no wrong entity in the answer. In brackets: 95% bootstrap interval over questions (1000 resamples, seed 0).
 
-| baseline | signal | AUROC: exact match | AUROC: no wrong entity | n | n exact | n no wrong |
-|---|---|---|---|---|---|---|
-| B0 | agent confidence | n/a | 0.621 | 215 | 0 | 3 |
-| B0 | verifier pass | n/a | 0.500 | 215 | 0 | 3 |
-| B0 | GNN weakest-link score | n/a | 0.748 | 215 | 0 | 3 |
-| B1 | agent confidence | 0.505 | 0.787 | 482 | 262 | 459 |
-| B1 | verifier pass | 0.525 | 0.837 | 482 | 262 | 459 |
-| B1 | GNN weakest-link score | 0.539 | 0.637 | 482 | 262 | 459 |
+| baseline | signal | AUROC: exact match | AUROC: graph match | AUROC: no wrong entity | n | n exact | n graph | n no wrong |
+|---|---|---|---|---|---|---|---|---|
+| B0 | agent confidence | n/a | n/a | 0.621 (0.53 to 0.73) | 215 | 0 | 0 | 3 |
+| B0 | verifier pass | n/a | n/a | 0.500 (0.50 to 0.50) | 215 | 0 | 0 | 3 |
+| B0 | GNN weakest-link score | n/a | n/a | 0.748 (0.69 to 0.80) | 215 | 0 | 0 | 3 |
+| B1 | agent confidence | 0.505 (0.46 to 0.55) | 0.730 (0.65 to 0.82) | 0.787 (0.67 to 0.89) | 482 | 262 | 442 | 459 |
+| B1 | verifier pass | 0.525 (0.48 to 0.57) | 0.850 (0.83 to 0.87) | 0.837 (0.81 to 0.86) | 482 | 262 | 442 | 459 |
+| B1 | GNN weakest-link score | 0.539 (0.48 to 0.59) | 0.638 (0.54 to 0.73) | 0.637 (0.50 to 0.76) | 482 | 262 | 442 | 459 |
 
-Verifier as a detector on B1 (answered questions):
+Verifier as a detector on B1 (answered questions, 95% Wilson intervals):
 
 | error definition | errors | caught | catch rate | non-errors | false alarms | false-alarm rate |
 |---|---|---|---|---|---|---|
-| names a wrong entity (unsupported) | 23 | 23 | 1.000 | 459 | 150 | 0.327 |
-| not an exact match (any error) | 220 | 85 | 0.386 | 262 | 88 | 0.336 |
+| names a wrong entity (unsupported) | 23 | 23 | 1.000 (0.86 to 1.00) | 459 | 150 | 0.327 (0.29 to 0.37) |
+| differs from what the graph supports | 40 | 40 | 1.000 (0.91 to 1.00) | 442 | 133 | 0.301 (0.26 to 0.35) |
+| not an exact match (any error) | 220 | 85 | 0.386 (0.32 to 0.45) | 262 | 88 | 0.336 (0.28 to 0.40) |
 
-Mean B1 confidence: 0.954 when right, 0.939 when wrong.
+Of the 40 answers that differ from what the graph supports, 17 only leave out reachable entities. The verifier has no check for missing answers, so it only catches these when their evidence is also faulty.
+
+Mean B1 confidence: 0.954 when right and 0.939 when wrong by exact match; 0.957 and 0.838 by graph match.
 
 ### GNN link prediction (held-out `uses` edges)
 
@@ -164,11 +173,16 @@ Full tables: [`results/summary.md`](results/summary.md).
 - **The graph is what makes the agent work.** Closed-book, the same LLM gets almost
   nothing right and most of its "evidence" cites IDs that are not active ATT&CK objects.
   With tools it reaches a high F1, and on the `complete` set it is mostly exactly right.
-- **Confidence does not know when the agent is wrong.** The agent reports about the same
-  high confidence whether its answer is exact or not; AUROC sits at chance.
-- **The verifier catches wrong entities, not missing ones.** Every answer naming an entity
-  outside the ground truth fails verification. But most B1 errors are omissions, often an
-  answer that needs a held-out edge, and a chain check cannot see what is not claimed.
+- **Confidence knows a little about the agent's own mistakes, nothing about gaps in the
+  graph.** Against the full ground truth its AUROC sits at chance. Most non-exact answers only
+  lack entities behind a held-out edge, though, and the agent cannot know about those. Against
+  what the graph supports, confidence is well above chance: it drops on wrong answers, but
+  stays high on average.
+- **The verifier is the better signal for the agent's own mistakes.** Every answer that names
+  a wrong entity or differs from what the graph supports fails verification. For answers that
+  only leave something out this is partly luck: a chain check cannot see what is not claimed,
+  and these were caught because their evidence was also faulty. The number of real mistakes is
+  small, so the catch rates come with wide intervals.
 - **The verifier is strict.** It also rejects many correct answers whose evidence skips a hop
   (common on 3-hop questions), so B2 trades a lot of coverage for perfect precision. Its
   selective accuracy is only slightly above B1's, and a threshold on confidence or on the GNN
@@ -241,7 +255,9 @@ results/      generated tables and figures (raw per-question runs are not commit
   a cross-model check is future work.
 - **Exact match is harsh on the `incomplete` set.** By construction a faithful graph agent
   cannot get an exact match there, so EM on that set measures the split, not the agent.
-- **The verifier checks support, not completeness.** It cannot flag missing answers, and its
+- **The graph-match analysis is exploratory.** That definition of "right" was added after the
+  first results were in. Both definitions are reported side by side.
+- **The verifier checks support, not completeness.** It has no check for missing answers, and its
   strictness about full chains also rejects correct answers with partial evidence.
 - **The GNN is small and transductive.** It only scores entities that are in the graph, and
   its gain over tail popularity is modest.

@@ -1,13 +1,16 @@
 """Tests for eval/report.py: constant guess, coverage curve, verifier catch rates."""
 
 from kgagent.agent.loop import AgentRun
-from kgagent.agent.schema import AgentAnswer, Triple
+from kgagent.agent.schema import AgentAnswer, Question, Triple
 from kgagent.eval.report import (
     at_coverage,
     constant_guesses,
     coverage_curve,
     gnn_evidence_score,
     has_wrong_entity,
+    matches_graph,
+    reachable_answers,
+    signal_table,
     verifier_catch,
 )
 from kgagent.eval.run import RunRecord
@@ -68,6 +71,51 @@ def test_constant_guess_on_fixture(mini_graph):
 def test_has_wrong_entity():
     assert has_wrong_entity(record("q", ["a", "x"], ["a", "b"]))
     assert not has_wrong_entity(record("q", ["a"], ["a", "b"]))  # omission only
+
+
+def test_reachable_answers_exclude_heldout_edges(mini_graph):
+    # Alpha -uses-> EvilRAT -uses-> Command Execution -in-tactic-> Execution, with the
+    # EvilRAT edge held out: the question keeps its answer but the graph supports none.
+    q = Question(
+        id="q",
+        template="group_software_technique_tactics",
+        hops=3,
+        set="incomplete",
+        entity="intrusion-set--g1",
+        entity_name="Alpha",
+        text="",
+        answer=["x-mitre-tactic--ta2"],
+    )
+    assert reachable_answers([q], mini_graph) == {"q": {"x-mitre-tactic--ta2"}}
+    agent_graph = mini_graph.copy()
+    agent_graph.remove_edge("malware--s1", "attack-pattern--t2", key="uses")
+    assert reachable_answers([q], agent_graph) == {"q": set()}
+
+
+def test_matches_graph_ignores_heldout_answers():
+    # "b" is a true answer but needs a held-out edge: the graph only supports "a".
+    reachable = {"q": {"a"}}
+    assert matches_graph(record("q", ["a"], ["a", "b"]), reachable)
+    assert not matches_graph(record("q", ["a", "b"], ["a", "b"]), reachable)
+    # Leaving out something the graph does support is a real mistake.
+    assert not matches_graph(record("q", ["a"], ["a", "b"]), {"q": {"a", "b"}})
+
+
+def test_signal_table_scores_both_definitions_of_right():
+    reachable = {"q1": {"a"}, "q2": {"a"}, "q3": {"a", "b"}}
+    records = [
+        record("q1", ["a"], ["a"], confidence=0.9),  # right either way
+        record("q2", ["a"], ["a", "b"], confidence=0.9),  # misses only a held-out answer
+        record("q3", ["a"], ["a", "b"], confidence=0.2),  # misses a reachable answer
+    ]
+    row = next(
+        s
+        for s in signal_table(records, FakeScorer({}), reachable)
+        if s.baseline == "B1" and s.signal == "agent confidence"
+    )
+    assert (row.n, row.n_exact, row.n_graph) == (3, 1, 2)
+    assert row.auroc_exact == 0.75
+    assert row.auroc_graph == 1.0
 
 
 def test_verifier_catch_counts():

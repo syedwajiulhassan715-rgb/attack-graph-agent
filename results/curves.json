@@ -2254,54 +2254,120 @@
    "baseline": "B0",
    "signal": "agent confidence",
    "auroc_exact": null,
+   "auroc_exact_ci": null,
+   "auroc_graph": null,
+   "auroc_graph_ci": null,
    "auroc_no_wrong": 0.6210691823899371,
+   "auroc_no_wrong_ci": [
+    0.5260663507109005,
+    0.7313084112149533
+   ],
    "n": 215,
    "n_exact": 0,
+   "n_graph": 0,
    "n_no_wrong": 3
   },
   {
    "baseline": "B0",
    "signal": "verifier pass",
    "auroc_exact": null,
+   "auroc_exact_ci": null,
+   "auroc_graph": null,
+   "auroc_graph_ci": null,
    "auroc_no_wrong": 0.5,
+   "auroc_no_wrong_ci": [
+    0.5,
+    0.5
+   ],
    "n": 215,
    "n_exact": 0,
+   "n_graph": 0,
    "n_no_wrong": 3
   },
   {
    "baseline": "B0",
    "signal": "GNN weakest-link score",
    "auroc_exact": null,
+   "auroc_exact_ci": null,
+   "auroc_graph": null,
+   "auroc_graph_ci": null,
    "auroc_no_wrong": 0.7476415094339622,
+   "auroc_no_wrong_ci": [
+    0.6892523364485982,
+    0.8028169014084507
+   ],
    "n": 215,
    "n_exact": 0,
+   "n_graph": 0,
    "n_no_wrong": 3
   },
   {
    "baseline": "B1",
    "signal": "agent confidence",
    "auroc_exact": 0.5054476058292853,
+   "auroc_exact_ci": [
+    0.4591859583850076,
+    0.5538951191987587
+   ],
+   "auroc_graph": 0.7298076923076923,
+   "auroc_graph_ci": [
+    0.6453179929689997,
+    0.817952821242295
+   ],
    "auroc_no_wrong": 0.7870133560670645,
+   "auroc_no_wrong_ci": [
+    0.673174258857556,
+    0.8876101165103722
+   ],
    "n": 482,
    "n_exact": 262,
+   "n_graph": 442,
    "n_no_wrong": 459
   },
   {
    "baseline": "B1",
    "signal": "verifier pass",
    "auroc_exact": 0.5252428868841083,
+   "auroc_exact_ci": [
+    0.4805764411027569,
+    0.5656570986351485
+   ],
+   "auroc_graph": 0.8495475113122172,
+   "auroc_graph_ci": [
+    0.8277777777777777,
+    0.8710407239819005
+   ],
    "auroc_no_wrong": 0.8366013071895425,
+   "auroc_no_wrong_ci": [
+    0.8144444444444444,
+    0.8573008849557522
+   ],
    "n": 482,
    "n_exact": 262,
+   "n_graph": 442,
    "n_no_wrong": 459
   },
   {
    "baseline": "B1",
    "signal": "GNN weakest-link score",
    "auroc_exact": 0.5387838306731436,
+   "auroc_exact_ci": [
+    0.4837513307852069,
+    0.5899432447397563
+   ],
+   "auroc_graph": 0.6384898190045248,
+   "auroc_graph_ci": [
+    0.5421374419173393,
+    0.7274543378995434
+   ],
    "auroc_no_wrong": 0.637018092261059,
+   "auroc_no_wrong_ci": [
+    0.5049478571972292,
+    0.7640418502202643
+   ],
    "n": 482,
    "n_exact": 262,
+   "n_graph": 442,
    "n_no_wrong": 459
   }
  ],

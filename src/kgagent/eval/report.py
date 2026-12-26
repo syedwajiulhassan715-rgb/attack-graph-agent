@@ -23,13 +23,20 @@ from pydantic import BaseModel
 
 from kgagent.agent.schema import Question
 from kgagent.eval import invented
-from kgagent.eval.metrics import auroc, group_scores, markdown_table, set_scores
+from kgagent.eval.metrics import (
+    auroc,
+    auroc_interval,
+    group_scores,
+    markdown_table,
+    set_scores,
+    wilson_interval,
+)
 from kgagent.eval.run import RAW_DIR, RESULTS_DIR, ROOT, RunRecord, answered, b2_rows
 from kgagent.gnn.score import GNNScorer
 from kgagent.graph.build import build_graph_from_file
 from kgagent.graph.split import split_uses_edges
 from kgagent.questions.generate import BUNDLE_PATH, MAX_ANSWERS, QUESTIONS_PATH, read_questions
-from kgagent.questions.templates import TEMPLATES, follow_path
+from kgagent.questions.templates import TEMPLATES, TEMPLATES_BY_NAME, follow_path
 
 SUMMARY_PATH = RESULTS_DIR / "summary.md"
 CURVES_PATH = RESULTS_DIR / "curves.json"  # data behind the figures
@@ -114,22 +121,48 @@ def has_wrong_entity(record: RunRecord) -> bool:
     return bool(set(record.predicted) - set(record.gold))
 
 
+def reachable_answers(
+    questions: Sequence[Question], agent_graph: nx.MultiDiGraph
+) -> dict[str, set[str]]:
+    """Per question: the answers the agent's graph supports, i.e. without held-out edges."""
+    return {
+        q.id: follow_path(agent_graph, q.entity, TEMPLATES_BY_NAME[q.template].path)
+        for q in questions
+    }
+
+
+def matches_graph(record: RunRecord, reachable: dict[str, set[str]]) -> bool:
+    """The answer is exactly what the agent's graph supports.
+
+    Same as exact match on `complete` questions. On `incomplete` ones exact match needs an
+    edge the agent never saw, so this is the fair test of its reasoning.
+    """
+    return set(record.predicted) == reachable[record.question_id]
+
+
+Interval = tuple[float, float] | None
+
+
 class SignalRow(BaseModel):
     baseline: str
     signal: str
     auroc_exact: float | None
+    auroc_exact_ci: Interval
+    auroc_graph: float | None
+    auroc_graph_ci: Interval
     auroc_no_wrong: float | None
+    auroc_no_wrong_ci: Interval
     n: int
     n_exact: int
+    n_graph: int
     n_no_wrong: int
 
 
 def signal_table(
-    records: Sequence[RunRecord], scorer: GNNScorer
-) -> tuple[list[SignalRow], dict[str, dict[str, list[float]]]]:
-    """AUROC of each signal for (a) exact match and (b) no wrong entity, per baseline."""
+    records: Sequence[RunRecord], scorer: GNNScorer, reachable: dict[str, set[str]]
+) -> list[SignalRow]:
+    """AUROC of each signal for exact match, graph match and no wrong entity, per baseline."""
     rows = []
-    raw: dict[str, dict[str, list[float]]] = {}
     for baseline in ("B0", "B1"):
         rs = [r for r in records if r.baseline == baseline and answered(r)]
         signals: dict[str, list[float]] = {
@@ -137,8 +170,8 @@ def signal_table(
             "verifier pass": [float(bool(r.verify_passed)) for r in rs],
             "GNN weakest-link score": [gnn_evidence_score(r, scorer) for r in rs],
         }
-        raw[baseline] = signals
         exact = [r.exact_match for r in rs]
+        graph = [matches_graph(r, reachable) for r in rs]
         no_wrong = [not has_wrong_entity(r) for r in rs]
         for name, values in signals.items():
             rows.append(
@@ -146,13 +179,18 @@ def signal_table(
                     baseline=baseline,
                     signal=name,
                     auroc_exact=auroc(values, exact),
+                    auroc_exact_ci=auroc_interval(values, exact),
+                    auroc_graph=auroc(values, graph),
+                    auroc_graph_ci=auroc_interval(values, graph),
                     auroc_no_wrong=auroc(values, no_wrong),
+                    auroc_no_wrong_ci=auroc_interval(values, no_wrong),
                     n=len(rs),
                     n_exact=sum(exact),
+                    n_graph=sum(graph),
                     n_no_wrong=sum(no_wrong),
                 )
             )
-    return rows, raw
+    return rows
 
 
 class VerifierCatch(BaseModel):
@@ -229,6 +267,10 @@ def _fmt(value: float | None, digits: int = 3) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
+def _fmt_ci(value: float | None, ci: Interval) -> str:
+    return _fmt(value) if ci is None else f"{_fmt(value)} ({ci[0]:.2f} to {ci[1]:.2f})"
+
+
 def _section(path: Path, heading: str) -> list[str]:
     """Lines of one '## heading' section of a generated markdown file (without heading)."""
     lines = path.read_text(encoding="utf-8").splitlines()
@@ -267,17 +309,20 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
     rows += b2_rows(records)
     by_baseline = {b: [r for r in rows if r["baseline"] == b] for b in BASELINE_ORDER}
 
-    signal_rows, signal_values = signal_table(records, scorer)
+    reachable = reachable_answers(run_questions, agent_graph)
+    signal_rows = signal_table(records, scorer, reachable)
     catch_wrong = verifier_catch(records, has_wrong_entity)
     catch_any = verifier_catch(records, lambda r: not r.exact_match)
-    conf_auc = next(
-        s.auroc_exact for s in signal_rows if s.baseline == "B1" and s.signal == "agent confidence"
-    )
-    conf_auc_nw, verify_auc_nw = (
-        next(s.auroc_no_wrong for s in signal_rows if s.baseline == "B1" and s.signal == name)
+    catch_graph = verifier_catch(records, lambda r: not matches_graph(r, reachable))
+    conf, verifier = (
+        next(s for s in signal_rows if s.baseline == "B1" and s.signal == name)
         for name in ("agent confidence", "verifier pass")
     )
     answered_b1 = [r for r in b1 if answered(r)]
+    n_inexact = sum(not r.exact_match for r in answered_b1)
+    n_only_heldout = sum(not r.exact_match and matches_graph(r, reachable) for r in answered_b1)
+    graph_errors = [r for r in answered_b1 if not matches_graph(r, reachable)]
+    n_omission_only = sum(set(r.predicted) < reachable[r.question_id] for r in graph_errors)
     curves = {
         "agent confidence": coverage_curve(b1, [r.confidence or 0.0 for r in b1]),
         "GNN weakest-link score": coverage_curve(b1, [gnn_evidence_score(r, scorer) for r in b1]),
@@ -295,9 +340,13 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
     # --- headline ---
     headline = (
         f"On k-hop questions, agent confidence separates right from wrong answers with "
-        f"AUROC = {_fmt(conf_auc, 2)}, while the verifier catches "
+        f"AUROC = {_fmt(conf.auroc_exact, 2)}, while the verifier catches "
         f"{100 * catch_wrong.catch_rate:.0f}% of unsupported answers at "
         f"{100 * catch_wrong.false_alarm_rate:.0f}% false-alarm rate."
+    )
+    graph_headline = (
+        f"Judged only on what its own graph supports, confidence reaches AUROC = "
+        f"{_fmt(conf.auroc_graph, 2)} and the verifier {_fmt(verifier.auroc_graph, 2)}."
     )
     lines = [
         "# Results summary",
@@ -316,18 +365,24 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
         "## Headline",
         "",
         f"> {headline}",
+        ">",
+        f"> {graph_headline}",
         "",
-        "Right = exact match with the ground-truth answer set (B1, answered questions). "
+        "First sentence: right = exact match with the ground-truth answer set (B1, answered "
+        "questions). "
         "Unsupported = the answer names at least one entity that is not a true answer; "
         "the verifier catches an answer when its evidence fails a check; a false alarm is "
         "a failed check on an answer with no wrong entity.",
         "",
-        f"Read with: the two halves use different definitions of wrong. On the same target "
-        f"(no wrong entity) confidence reaches AUROC {_fmt(conf_auc_nw, 2)} and verifier pass "
-        f"{_fmt(verify_auc_nw, 2)}. Most B1 errors are omissions (a missing answer, often "
-        f"one that needs a held-out edge), and those the verifier cannot see: it catches "
-        f"{100 * catch_any.catch_rate:.0f}% of all non-exact answers at "
-        f"{100 * catch_any.false_alarm_rate:.0f}% false alarms. Only "
+        "Second sentence: right = the answer is exactly the set reachable in the agent's "
+        f"graph. This matters because {n_only_heldout} of the {n_inexact} non-exact answers "
+        "are only missing entities that need a held-out edge, which the agent had no way to "
+        f"find. The other {len(graph_errors)} are the agent's own mistakes. This definition "
+        "was added after seeing the first results, so read it as an exploratory analysis.",
+        "",
+        "The two halves of the first sentence use different definitions of wrong. On the same "
+        f"target (no wrong entity) confidence reaches AUROC {_fmt(conf.auroc_no_wrong, 2)} and "
+        f"the verifier {_fmt(verifier.auroc_no_wrong, 2)}. Only "
         f"{catch_wrong.n_unsupported} of {catch_wrong.n_unsupported + catch_wrong.n_supported} "
         "answered B1 questions name a wrong entity.",
         "",
@@ -393,18 +448,22 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
         "",
         "AUROC over answered questions (0.5 = chance). Signals: the agent's own confidence; "
         "verifier pass (0/1); GNN weakest-link score = lowest GNN probability among the "
-        "cited triples. Targets: exact match, and no wrong entity in the answer.",
+        "cited triples. Targets: exact match with the ground truth; graph match (the answer is "
+        "exactly what the agent's graph supports); no wrong entity in the answer. In brackets: "
+        "95% bootstrap interval over questions (1000 resamples, seed 0).",
         "",
-        "| baseline | signal | AUROC: exact match | AUROC: no wrong entity | n | "
-        "n exact | n no wrong |",
-        "|---|---|---|---|---|---|---|",
+        "| baseline | signal | AUROC: exact match | AUROC: graph match | "
+        "AUROC: no wrong entity | n | n exact | n graph | n no wrong |",
+        "|---|---|---|---|---|---|---|---|---|",
         *[
-            f"| {s.baseline} | {s.signal} | {_fmt(s.auroc_exact)} | {_fmt(s.auroc_no_wrong)} | "
-            f"{s.n} | {s.n_exact} | {s.n_no_wrong} |"
+            f"| {s.baseline} | {s.signal} | {_fmt_ci(s.auroc_exact, s.auroc_exact_ci)} | "
+            f"{_fmt_ci(s.auroc_graph, s.auroc_graph_ci)} | "
+            f"{_fmt_ci(s.auroc_no_wrong, s.auroc_no_wrong_ci)} | "
+            f"{s.n} | {s.n_exact} | {s.n_graph} | {s.n_no_wrong} |"
             for s in signal_rows
         ],
         "",
-        "Verifier as a detector on B1 (answered questions):",
+        "Verifier as a detector on B1 (answered questions, 95% Wilson intervals):",
         "",
         "| error definition | errors | caught | catch rate | non-errors | false alarms | "
         "false-alarm rate |",
@@ -412,20 +471,28 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
     ]
     for name, c in (
         ("names a wrong entity (unsupported)", catch_wrong),
+        ("differs from what the graph supports", catch_graph),
         ("not an exact match (any error)", catch_any),
     ):
         lines.append(
-            f"| {name} | {c.n_unsupported} | {c.caught} | {c.catch_rate:.3f} | "
-            f"{c.n_supported} | {c.false_alarms} | {c.false_alarm_rate:.3f} |"
+            f"| {name} | {c.n_unsupported} | {c.caught} | "
+            f"{_fmt_ci(c.catch_rate, wilson_interval(c.caught, c.n_unsupported))} | "
+            f"{c.n_supported} | {c.false_alarms} | "
+            f"{_fmt_ci(c.false_alarm_rate, wilson_interval(c.false_alarms, c.n_supported))} |"
         )
-    mean_conf = {
-        label: statistics.mean(r.confidence or 0.0 for r in answered_b1 if r.exact_match == ok)
-        for label, ok in (("right", True), ("wrong", False))
-    }
+    mean_conf = [
+        statistics.mean(r.confidence or 0.0 for r in answered_b1 if is_right(r) == ok)
+        for is_right in (lambda r: r.exact_match, lambda r: matches_graph(r, reachable))
+        for ok in (True, False)
+    ]
     lines += [
         "",
-        f"Mean B1 confidence: {mean_conf['right']:.3f} when right, "
-        f"{mean_conf['wrong']:.3f} when wrong.",
+        f"Of the {len(graph_errors)} answers that differ from what the graph supports, "
+        f"{n_omission_only} only leave out reachable entities. The verifier has no check for "
+        "missing answers, so it only catches these when their evidence is also faulty.",
+        "",
+        f"Mean B1 confidence: {mean_conf[0]:.3f} when right and {mean_conf[1]:.3f} when wrong by "
+        f"exact match; {mean_conf[2]:.3f} and {mean_conf[3]:.3f} by graph match.",
         "",
         "## B2: coverage vs. accuracy",
         "",
