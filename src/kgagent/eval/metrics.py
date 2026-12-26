@@ -1,8 +1,10 @@
-"""Metrics for set-valued answers: set precision/recall/F1, grouped means, tables and AUROC.
+"""Metrics for set-valued answers: set P/R/F1, grouped means, tables, AUROC and intervals.
 
 Pure Python (no numpy/sklearn) so the numbers can be checked by hand in tests.
 """
 
+import math
+import random
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -135,3 +137,39 @@ def auroc(scores: Sequence[float], labels: Sequence[bool]) -> float | None:
     rank_sum_pos = sum(r for r, lab in zip(ranks, labels, strict=True) if lab)
     u = rank_sum_pos - n_pos * (n_pos + 1) / 2
     return u / (n_pos * n_neg)
+
+
+def auroc_interval(
+    scores: Sequence[float], labels: Sequence[bool], n_resamples: int = 1000, seed: int = 0
+) -> tuple[float, float] | None:
+    """95% percentile bootstrap interval for the AUROC, resampling questions.
+
+    Resamples with only one class are skipped. None if the AUROC itself is undefined.
+    """
+    if auroc(scores, labels) is None:
+        return None
+    rng = random.Random(seed)
+    n = len(scores)
+    values = []
+    for _ in range(n_resamples):
+        idx = rng.choices(range(n), k=n)
+        value = auroc([scores[i] for i in idx], [labels[i] for i in idx])
+        if value is not None:
+            values.append(value)
+    if not values:
+        return None
+    values.sort()
+    last = len(values) - 1
+    return values[round(0.025 * last)], values[round(0.975 * last)]
+
+
+def wilson_interval(successes: int, n: int) -> tuple[float, float] | None:
+    """95% Wilson interval for a proportion. Unlike the bootstrap it works at 0% and 100%."""
+    if n == 0:
+        return None
+    z = 1.959964
+    p = successes / n
+    centre = p + z * z / (2 * n)
+    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+    denom = 1 + z * z / n
+    return max(0.0, (centre - margin) / denom), min(1.0, (centre + margin) / denom)

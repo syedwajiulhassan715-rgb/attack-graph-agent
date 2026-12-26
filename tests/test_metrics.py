@@ -2,7 +2,15 @@
 
 import pytest
 
-from kgagent.eval.metrics import GroupRow, auroc, group_scores, markdown_table, set_scores
+from kgagent.eval.metrics import (
+    GroupRow,
+    auroc,
+    auroc_interval,
+    group_scores,
+    markdown_table,
+    set_scores,
+    wilson_interval,
+)
 
 # --- set_scores ----------------------------------------------------------------------------
 
@@ -172,3 +180,27 @@ def test_auroc_single_class_is_none():
 def test_auroc_length_mismatch_raises():
     with pytest.raises(ValueError, match="length mismatch"):
         auroc([0.1, 0.2], [True])
+
+
+# --- intervals -----------------------------------------------------------------------------
+
+
+def test_auroc_interval_contains_estimate_and_is_seeded():
+    scores = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]
+    labels = [True, True, False, True, False, True, False, False]
+    low, high = auroc_interval(scores, labels)
+    assert 0.0 <= low < auroc(scores, labels) < high <= 1.0
+    assert auroc_interval(scores, labels) == (low, high)
+
+
+def test_auroc_interval_perfect_separation_and_single_class():
+    assert auroc_interval([0.9, 0.8, 0.2, 0.1], [True, True, False, False]) == (1.0, 1.0)
+    assert auroc_interval([0.9, 0.8], [True, True]) is None
+
+
+def test_wilson_interval():
+    # 5 of 10: textbook value 0.237 to 0.763
+    assert wilson_interval(5, 10) == pytest.approx((0.2366, 0.7634), abs=1e-4)
+    # 10 of 10: upper end is 1, lower end is n / (n + z^2) = 10 / 13.84
+    assert wilson_interval(10, 10) == pytest.approx((0.7225, 1.0), abs=1e-4)
+    assert wilson_interval(0, 0) is None
