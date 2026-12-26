@@ -24,7 +24,7 @@ gnn:
 	uv run python scripts/train_gnn.py
 
 eval:
-	uv run python -m kgagent.eval.run --all --tag full
+	uv run python -m kgagent.eval.run --all --baselines B0 B1 B1R --tag full
 	uv run python -m kgagent.eval.invented --tag full
 	uv run python -m kgagent.eval.report --tag full
 	uv run python scripts/make_figures.py

@@ -182,6 +182,8 @@ def test_update_readme_replaces_only_the_block(tmp_path):
             "## Silent failures: which signal knows when B1 is wrong?",
             "### sub",
             "signals",
+            "## Verifier-guided retry",
+            "retry",
             "## GNN link prediction (held-out `uses` edges)",
             "gnn",
             "## Cost",

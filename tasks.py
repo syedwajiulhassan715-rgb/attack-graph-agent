@@ -8,33 +8,20 @@ from __future__ import annotations
 import subprocess
 import sys
 
+EVAL_RUN = ["uv", "run", "python", "-m", "kgagent.eval.run", "--baselines", "B0", "B1", "B1R"]
 TASKS: dict[str, list[list[str]]] = {
     "setup": [["uv", "sync"]],
     "data": [["uv", "run", "python", "scripts/download_data.py"]],
     "inspect": [["uv", "run", "python", "scripts/inspect_graph.py"]],
     "questions": [["uv", "run", "python", "-m", "kgagent.questions.generate"]],
     "pilot": [
-        [
-            "uv",
-            "run",
-            "python",
-            "-m",
-            "kgagent.eval.run",
-            "--baselines",
-            "B0",
-            "B1",
-            "B1R",
-            "--n",
-            "50",
-            "--tag",
-            "pilot",
-        ],
+        [*EVAL_RUN, "--n", "50", "--tag", "pilot"],
         ["uv", "run", "python", "-m", "kgagent.eval.retry", "--tag", "pilot"],
     ],
     "jaeger": [["docker", "compose", "up", "-d", "jaeger"]],
     "gnn": [["uv", "run", "python", "scripts/train_gnn.py"]],
     "eval": [
-        ["uv", "run", "python", "-m", "kgagent.eval.run", "--all", "--tag", "full"],
+        [*EVAL_RUN, "--all", "--tag", "full"],
         ["uv", "run", "python", "-m", "kgagent.eval.invented", "--tag", "full"],
         ["uv", "run", "python", "-m", "kgagent.eval.report", "--tag", "full"],
         ["uv", "run", "python", "scripts/make_figures.py"],

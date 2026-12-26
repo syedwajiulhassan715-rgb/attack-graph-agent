@@ -13,8 +13,9 @@ verification catch what the agent's own confidence misses?
 better than chance, but most of those "errors" are answers that needed an edge hidden from the
 agent. Measured against what its own graph supports, confidence is a useful but weak signal and
 the verifier is a clearly better one. The price is that the verifier also rejects many correct
-answers whose evidence is incomplete. Neither can tell when the graph itself has a gap. Numbers
-below.
+answers whose evidence is incomplete. Sending those back once recovers part of them, but it also
+teaches the agent to drop correct answers until the check passes. Neither signal can tell when
+the graph itself has a gap. Numbers below.
 
 ## How it works
 
@@ -63,6 +64,7 @@ flowchart LR
 | B0 | closed-book LLM: no graph, but still has to cite evidence triples |
 | B1 | graph agent |
 | B2 | graph agent + verifier: answers that fail verification count as abstentions |
+| B2R | B2 with one retry: a rejected answer goes back to the agent once, with the reasons |
 
 ## Results
 
@@ -86,6 +88,7 @@ The two halves of the first sentence use different definitions of wrong. On the 
 - **B0 closed-book**: the LLM without graph access, still asked for evidence triples.
 - **B1 graph agent**: the LLM with graph tools.
 - **B2 graph agent + verifier**: B1, but answers that fail verification abstain (scored as empty).
+- **B2R graph agent + verifier + one retry**: a rejected answer is sent back once with the reasons; answers that still fail abstain.
 
 | baseline | | n | answered | P | R | F1 | EM | faithfulness | invented-triple rate |
 |---|---|---|---|---|---|---|---|---|---|
@@ -93,9 +96,11 @@ The two halves of the first sentence use different definitions of wrong. On the 
 | B0 | closed-book LLM | 493 | 0.436 | 0.057 | 0.168 | 0.066 | 0.000 | 0.000 | 0.973 |
 | B1 | graph agent | 493 | 0.978 | 0.950 | 0.866 | 0.898 | 0.531 | 0.641 | 0.070 |
 | B2 | graph agent + verifier | 493 | 0.627 | 0.627 | 0.568 | 0.591 | 0.353 | 1.000 | 0.000 |
+| B2R | graph agent + verifier + one retry | 493 | 0.783 | 0.783 | 0.706 | 0.736 | 0.426 | 1.000 | 0.000 |
 | B2 | answered only | 309 | 1.000 | 1.000 | 0.906 | 0.943 | 0.563 | 1.000 | 0.000 |
+| B2R | answered only | 386 | 1.000 | 1.000 | 0.901 | 0.940 | 0.544 | 1.000 | 0.000 |
 
-Answered: share of questions with a non-empty answer. Faithfulness: share of answered questions whose evidence passes the verifier. Invented-triple rate: share of cited triples not in the agent's graph. P/R/F1/EM are macro-averages; an abstention scores 0. B2 keeps only verified answers, so its faithfulness is 1 by construction.
+Answered: share of questions with a non-empty answer. Faithfulness: share of answered questions whose evidence passes the verifier. Invented-triple rate: share of cited triples not in the agent's graph. P/R/F1/EM are macro-averages; an abstention scores 0. B2 and B2R keep only verified answers, so their faithfulness is 1 by construction.
 
 ### By hops
 
@@ -104,14 +109,17 @@ Answered: share of questions with a non-empty answer. Faithfulness: share of ans
 | 1 | B0 | 100 | 0.028 | 0.112 | 0.035 | 0.000 |
 | 1 | B1 | 100 | 1.000 | 0.909 | 0.949 | 0.410 |
 | 1 | B2 | 100 | 1.000 | 0.909 | 0.949 | 0.410 |
+| 1 | B2R | 100 | 1.000 | 0.909 | 0.949 | 0.410 |
 | 1 | C0 | 100 | 0.272 | 0.232 | 0.232 | 0.000 |
 | 2 | B0 | 283 | 0.044 | 0.193 | 0.052 | 0.000 |
 | 2 | B1 | 283 | 0.929 | 0.843 | 0.874 | 0.555 |
 | 2 | B2 | 283 | 0.604 | 0.543 | 0.566 | 0.378 |
+| 2 | B2R | 283 | 0.788 | 0.712 | 0.741 | 0.473 |
 | 2 | C0 | 283 | 0.379 | 0.339 | 0.318 | 0.000 |
 | 3 | B0 | 110 | 0.118 | 0.155 | 0.131 | 0.000 |
 | 3 | B1 | 110 | 0.958 | 0.886 | 0.913 | 0.582 |
 | 3 | B2 | 110 | 0.345 | 0.321 | 0.330 | 0.236 |
+| 3 | B2R | 110 | 0.573 | 0.505 | 0.529 | 0.318 |
 | 3 | C0 | 110 | 0.865 | 0.920 | 0.873 | 0.055 |
 
 ### Silent failures: which signal knows when B1 is wrong?
@@ -139,6 +147,42 @@ Of the 40 answers that differ from what the graph supports, 17 only leave out re
 
 Mean B1 confidence: 0.954 when right and 0.939 when wrong by exact match; 0.957 and 0.838 by graph match.
 
+### Verifier-guided retry
+
+179 of 493 answers failed verification and were sent back once with the reasons, within the same tool budget. Graph match: the answer is exactly what the agent's graph supports.
+
+| | questions | verified | coverage | graph match | verified but wrong | exact match | F1 (verified) | F1 (all) |
+|---|---|---|---|---|---|---|---|---|
+| B2 | 493 | 309 | 0.627 | 309 | 0 | 174 | 0.943 | 0.591 |
+| B2R | 493 | 386 | 0.783 | 369 | 17 | 210 | 0.940 | 0.736 |
+
+#### What happened to the retried questions
+
+Right: the answer matches the graph. Gave up: the second answer is empty or invalid.
+
+| first answer | retried | verified, right | verified, wrong | rejected, right | rejected, wrong | gave up |
+|---|---|---|---|---|---|---|
+| matched the graph | 133 | 60 | 11 | 34 | 10 | 18 |
+| did not match | 40 | 0 | 6 | 1 | 24 | 9 |
+| empty, but with rejected evidence | 6 | 0 | 0 | 0 | 1 | 5 |
+
+Of the 133 rejected answers that were right, 94 are still right after the retry. Verified but wrong: 17, of which 17 only leave out entities the graph supports. Gave up: 32, of which 27 had no tool calls left.
+
+By template:
+
+| template | retried | verified, right | verified, wrong | gave up |
+|---|---|---|---|---|
+| group_software_technique_tactics | 71 | 9 | 16 | 10 |
+| group_technique_mitigations | 62 | 34 | 1 | 15 |
+| group_techniques | 0 | 0 | 0 | 0 |
+| technique_software_groups | 46 | 17 | 0 | 7 |
+
+#### Extra cost of the retry
+
+| LLM calls | tool calls | input tokens | output tokens |
+|---|---|---|---|
+| 374 | 284 | 2196598 | 159994 |
+
 ### GNN link prediction (held-out `uses` edges)
 
 R-GCN encoder (2 layers, 4 bases, dim 128) with a DistMult decoder, trained on the agent graph (19086 triples; 854 `uses` triples kept for epoch selection). Best epoch 280 (validation MRR 0.165), a few minutes on CPU, seed 0. Dropout, weight decay and dim were chosen by validation MRR over a 2x2x2 grid; the held-out test edges played no part in any choice.
@@ -158,8 +202,9 @@ Per-edge-type breakdown and training curve: `results/gnn_summary.md`.
 |---|---|---|---|---|---|
 | B0 | 493 | 0 | 279876 | 1097268 | 2793 |
 | B1 | 2265 | 2233 | 4556082 | 482770 | 10221 |
+| B1R | 2639 | 2517 | 6752680 | 642764 | 15001 |
 
-Token counts are as reported by the API on the first (uncached) run; reruns are served from the disk cache.
+Token counts are as reported by the API on the first (uncached) run; reruns are served from the disk cache. B1R (B1 with the retry) includes the first attempt it shares with B1.
 Full tables: [`results/summary.md`](results/summary.md).
 
 <!-- results:end -->
@@ -187,6 +232,12 @@ Full tables: [`results/summary.md`](results/summary.md).
   (common on 3-hop questions), so B2 trades a lot of coverage for perfect precision. Its
   selective accuracy is only slightly above B1's, and a threshold on confidence or on the GNN
   score does about as well at the same coverage (figure above).
+- **One retry buys coverage, at a price.** Telling the agent why it was rejected gets many
+  correct answers through on the second try, so B2R answers clearly more questions than B2.
+  But it repairs evidence, not reasoning: no wrong first answer became a verified right one.
+  Some correct answers got worse, because the agent dropped entities it could not prove or
+  gave up when its tool calls ran out. On 3-hop questions most retries that pass are
+  incomplete. The verifier accepts them because it does not check for missing answers.
 - **"Invented" triples are mostly direction errors.** Most triples B1 cites that are not in
   its graph are real edges written backwards (e.g. *technique mitigates mitigation*), not
   hallucinated facts. B0's invented triples are mostly false or point at unknown IDs.
@@ -258,8 +309,11 @@ results/      generated tables and figures (raw per-question runs are not commit
 - **The graph-match analysis is exploratory.** That definition of "right" was added after the
   first results were in. Both definitions are reported side by side.
 - **The verifier checks support, not completeness.** It has no check for missing answers, and its
-  strictness about full chains also rejects correct answers with partial evidence.
+  strictness about full chains also rejects correct answers with partial evidence. Once the
+  agent gets its feedback, a pass means less than it did before.
+- **The retry shares the tool budget of the first attempt.** Part of its failures come from
+  running out of calls. A separate budget might do better; that was not tested.
 - **The GNN is small and transductive.** It only scores entities that are in the graph, and
   its gain over tail popularity is modest.
-- **Cost.** A cold run of B0 and B1 over all questions takes the tokens listed under *Cost*;
+- **Cost.** A cold run of B0, B1 and the retry over all questions takes the tokens listed under *Cost*;
   the disk cache makes every rerun free.

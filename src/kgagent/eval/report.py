@@ -4,6 +4,7 @@ Reads the scored runs (results/raw/<tag>_B0.jsonl, _B1.jsonl), the trained GNN
 (artifacts/rgcn.pt) and results/gnn_summary.md, and adds:
   C0  constant guess: per template, the same k most common answers for every question
   B2  B1 + verifier: answers that fail verification become abstentions
+  B2R the same after one verifier-guided retry (from _B1R.jsonl)
 
 Usage: python -m kgagent.eval.report --tag full
 """
@@ -22,7 +23,7 @@ import networkx as nx
 from pydantic import BaseModel
 
 from kgagent.agent.schema import Question
-from kgagent.eval import invented
+from kgagent.eval import invented, retry
 from kgagent.eval.metrics import (
     auroc,
     auroc_interval,
@@ -51,12 +52,13 @@ SUMMARY_PATH = RESULTS_DIR / "summary.md"
 CURVES_PATH = RESULTS_DIR / "curves.json"  # data behind the figures
 GNN_SUMMARY_PATH = RESULTS_DIR / "gnn_summary.md"
 VERSION_PATH = ROOT / "data" / "VERSION"
-BASELINE_ORDER = ["C0", "B0", "B1", "B2"]
+BASELINE_ORDER = ["C0", "B0", "B1", "B2", "B2R"]
 BASELINE_NAMES = {
     "C0": "constant guess",
     "B0": "closed-book LLM",
     "B1": "graph agent",
     "B2": "graph agent + verifier",
+    "B2R": "graph agent + verifier + one retry",
 }
 COVERAGE_TARGETS = (0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3)
 
@@ -290,13 +292,18 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
             records += [RunRecord.model_validate_json(line) for line in f if line.strip()]
     run_questions = [questions[qid] for qid in sorted({r.question_id for r in records})]
     b1 = [r for r in records if r.baseline == "B1"]
+    # Kept apart from `records`: the signal and invented-triple tables are about B0 and B1.
+    b1r = retry.read_records(tag, "B1R")
+    if [r.question_id for r in b1] != [r.question_id for r in b1r]:
+        raise SystemExit("B1 and B1R were not run on the same questions")
     model = sorted({r.model for r in records})
-    hashes = sorted({f"{r.baseline}={r.prompt_hash}" for r in records})
+    hashes = sorted({f"{r.baseline}={r.prompt_hash}" for r in [*records, *b1r]})
 
     guesses = constant_guesses(agent_graph)
     rows: list[dict] = [*c0_rows(run_questions, guesses)]
     rows += [r.model_dump(exclude={"run"}) | {"abstained": not answered(r)} for r in records]
     rows += b2_rows(records)
+    rows += b2_rows(b1r, source="B1R", name="B2R")
     by_baseline = {b: [r for r in rows if r["baseline"] == b] for b in BASELINE_ORDER}
 
     reachable = reachable_answers(run_questions, agent_graph)
@@ -385,6 +392,8 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
         "- **B1 graph agent**: the LLM with graph tools.",
         "- **B2 graph agent + verifier**: B1, but answers that fail verification abstain "
         "(scored as empty).",
+        "- **B2R graph agent + verifier + one retry**: a rejected answer is sent back once with "
+        "the reasons; answers that still fail abstain.",
         "",
         "| baseline | | n | answered | P | R | F1 | EM | faithfulness | invented-triple rate |",
         "|---|---|---|---|---|---|---|---|---|---|",
@@ -401,7 +410,7 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
             faith = _fmt(sum(bool(r.verify_passed) for r in ans) / len(ans)) if ans else "n/a"
             n_ev = sum(r.n_evidence for r in recs)
             inv = _fmt(sum(r.n_invented for r in recs) / n_ev) if n_ev else "n/a"
-        elif b == "B2":
+        elif b in ("B2", "B2R"):
             faith, inv = "1.000", "0.000"
         else:
             faith, inv = "n/a", "n/a"
@@ -409,17 +418,19 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
             f"| {b} | {BASELINE_NAMES[b]} | {g.n} | {answered_share:.3f} | {g.precision:.3f} | "
             f"{g.recall:.3f} | {g.f1:.3f} | {g.exact_match:.3f} | {faith} | {inv} |"
         )
-    kept_rows = [r for r in by_baseline["B2"] if not r["abstained"]]
-    g = group_scores(kept_rows, [])[0]
+    for b in ("B2", "B2R"):
+        g = group_scores([r for r in by_baseline[b] if not r["abstained"]], [])[0]
+        lines.append(
+            f"| {b} | answered only | {g.n} | 1.000 | {g.precision:.3f} | {g.recall:.3f} | "
+            f"{g.f1:.3f} | {g.exact_match:.3f} | 1.000 | 0.000 |"
+        )
     lines += [
-        f"| B2 | answered only | {g.n} | 1.000 | {g.precision:.3f} | {g.recall:.3f} | "
-        f"{g.f1:.3f} | {g.exact_match:.3f} | 1.000 | 0.000 |",
         "",
         "Answered: share of questions with a non-empty answer. Faithfulness: share of "
         "answered questions whose evidence passes the verifier. Invented-triple rate: share "
         "of cited triples not in the agent's graph. P/R/F1/EM are macro-averages; an "
-        "abstention scores 0. B2 keeps only verified answers, so its faithfulness is 1 by "
-        "construction.",
+        "abstention scores 0. B2 and B2R keep only verified answers, so their "
+        "faithfulness is 1 by construction.",
         "",
         "## By hops",
         "",
@@ -507,6 +518,17 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
         f"F1 {b2_point.f1:.3f}. Confidence has only "
         f"{len(curves['agent confidence'])} distinct values, so its curve has few points.",
         "",
+        "## Verifier-guided retry",
+        "",
+        f"{sum(r.run.retried for r in b1r)} of {len(b1r)} answers failed verification and were "
+        "sent back once with the reasons, within the same tool budget. Graph match: the answer "
+        "is exactly what the agent's graph supports.",
+        "",
+        *retry.summary_markdown(b1, b1r, reachable, tag)
+        .split("\n## Verified answers\n", 1)[1]
+        .replace("\n## ", "\n### ")
+        .splitlines()[1:],
+        "",
         "## Invented triples",
         "",
         *invented.summary_markdown(items, tag)
@@ -525,8 +547,7 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
         "| baseline | LLM calls | tool calls | input tokens | output tokens | tokens/question |",
         "|---|---|---|---|---|---|",
     ]
-    for b in ("B0", "B1"):
-        rs = [r for r in records if r.baseline == b]
+    for b, rs in (("B0", [r for r in records if r.baseline == "B0"]), ("B1", b1), ("B1R", b1r)):
         tin, tout = sum(r.prompt_tokens for r in rs), sum(r.completion_tokens for r in rs)
         lines.append(
             f"| {b} | {sum(r.n_llm_calls for r in rs)} | {sum(r.n_tool_calls for r in rs)} | "
@@ -535,7 +556,8 @@ def build(tag: str) -> tuple[str, dict[str, Any]]:
     lines += [
         "",
         "Token counts are as reported by the API on the first (uncached) run; reruns are "
-        "served from the disk cache.",
+        "served from the disk cache. B1R (B1 with the retry) includes the first attempt it shares "
+        "with B1.",
     ]
     text = "\n".join(lines).replace("\n\n\n", "\n\n") + "\n"
     curve_data = {
@@ -560,6 +582,7 @@ README_SECTIONS = (
     "## Baselines",
     "## By hops",
     "## Silent failures: which signal knows when B1 is wrong?",
+    "## Verifier-guided retry",
     "## GNN link prediction (held-out `uses` edges)",
     "## Cost",
 )
