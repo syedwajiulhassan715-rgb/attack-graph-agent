@@ -15,10 +15,24 @@ Model: `gpt-5.4-mini`. Retried: 15 of 50 questions. Prompt hash: B1R=59c5782817e
 
 ## What happened to the retried questions
 
-| first answer | retried | verified after retry | ...and graph match | graph match after retry | no valid answer |
-|---|---|---|---|---|---|
-| matched the graph | 13 | 7 | 7 | 12 | 0 |
-| did not match | 2 | 0 | 0 | 0 | 0 |
+Right: the answer matches the graph. Gave up: the second answer is empty or invalid.
+
+| first answer | retried | verified, right | verified, wrong | rejected, right | rejected, wrong | gave up |
+|---|---|---|---|---|---|---|
+| matched the graph | 13 | 7 | 0 | 5 | 1 | 0 |
+| did not match | 2 | 0 | 0 | 0 | 2 | 0 |
+| empty, but with rejected evidence | 0 | 0 | 0 | 0 | 0 | 0 |
+
+Of the 13 rejected answers that were right, 12 are still right after the retry.
+
+By template:
+
+| template | retried | verified, right | verified, wrong | gave up |
+|---|---|---|---|---|
+| group_software_technique_tactics | 5 | 1 | 0 | 0 |
+| group_technique_mitigations | 8 | 6 | 0 | 0 |
+| group_techniques | 0 | 0 | 0 | 0 |
+| technique_software_groups | 2 | 0 | 0 | 0 |
 
 ## Extra cost of the retry
 

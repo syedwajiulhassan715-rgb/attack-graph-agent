@@ -1,7 +1,7 @@
 """Tests for eval/retry.py: verified-answer rows and retry outcomes, by hand."""
 
 from kgagent.agent.schema import AgentAnswer
-from kgagent.eval.retry import gate_row, retry_outcomes
+from kgagent.eval.retry import dropped_answers, gate_row, retry_outcomes
 from test_report import record
 
 REACHABLE = {q: {"a", "b"} for q in ("q1", "q2", "q3", "q4", "q5")}
@@ -32,6 +32,23 @@ def test_gate_row():
 
 
 def test_retry_outcomes_split_by_first_answer():
-    right, wrong = retry_outcomes(RECORDS, REACHABLE)
-    assert (right.n, right.passed, right.passed_right, right.now_right) == (2, 2, 1, 1)
-    assert (wrong.n, wrong.passed, wrong.passed_right, wrong.now_right) == (2, 1, 1, 1)
+    out = retry_outcomes(RECORDS, REACHABLE)
+    right, wrong = out["right"], out["wrong"]
+    assert (right.n, right.verified_right, right.verified_wrong) == (2, 1, 1)
+    assert (wrong.n, wrong.verified_right, wrong.rejected_wrong) == (2, 1, 1)
+    assert out["empty"].n == 0
+
+
+def test_retry_outcomes_count_giving_up():
+    # An empty answer without evidence passes the verifier, but it is not a verified answer.
+    gave_up = retried("q1", ["a", "b"], [])
+    gave_up.n_tool_calls = 12
+    was_empty = retried("q2", [], [], verify_passed=False)
+    out = retry_outcomes([gave_up, was_empty], REACHABLE)
+    assert (out["right"].n, out["right"].gave_up, out["right"].gave_up_no_budget) == (1, 1, 1)
+    assert out["right"].verified == 0
+    assert (out["empty"].n, out["empty"].gave_up, out["empty"].gave_up_no_budget) == (1, 1, 0)
+
+
+def test_dropped_answers():
+    assert dropped_answers(RECORDS, REACHABLE) == 1  # q3

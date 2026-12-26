@@ -1,7 +1,7 @@
 """What does one verifier-guided retry (B1R) change compared with B1 and B2?
 
 Compares the B1 and B1R runs question by question and checks both ways the retry can go:
-right answers that were rejected and now pass, and wrong answers that now pass too.
+right answers that were rejected and now pass, and answers that got worse to please the verifier.
 
 Usage: python -m kgagent.eval.retry --tag pilot
 Reads results/raw/<tag>_B1.jsonl and _B1R.jsonl, writes results/<tag>_retry.md.
@@ -14,6 +14,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel
 
+from kgagent.agent.loop import MAX_TOOL_CALLS
 from kgagent.eval.run import (
     RAW_DIR,
     RESULTS_DIR,
@@ -58,33 +59,58 @@ def gate_row(name: str, records: Sequence[RunRecord], reachable: dict[str, set[s
     )
 
 
-class RetryOutcome(BaseModel):
-    """Retried questions, split by whether the first answer matched the graph."""
+FIRST_LABELS = {
+    "right": "matched the graph",
+    "wrong": "did not match",
+    "empty": "empty, but with rejected evidence",
+}
 
-    first_right: bool
+
+class RetryOutcome(BaseModel):
+    """Where retried questions ended up. Right means the answer matches the graph."""
+
     n: int = 0
-    passed: int = 0  # verified after the retry
-    passed_right: int = 0  # ...and matches the graph
-    now_right: int = 0  # matches the graph, verified or not
-    failed: int = 0  # no valid answer after the retry
+    verified_right: int = 0
+    verified_wrong: int = 0
+    rejected_right: int = 0
+    rejected_wrong: int = 0
+    gave_up: int = 0  # empty answer or no valid output
+    gave_up_no_budget: int = 0  # ...of which with no tool calls left
+
+    @property
+    def verified(self) -> int:
+        return self.verified_right + self.verified_wrong
 
 
 def retry_outcomes(
     records: Sequence[RunRecord], reachable: dict[str, set[str]]
-) -> list[RetryOutcome]:
-    out = {ok: RetryOutcome(first_right=ok) for ok in (True, False)}
+) -> dict[str, RetryOutcome]:
+    """Outcomes of the retried questions, keyed by the state of the first answer."""
+    out = {key: RetryOutcome() for key in FIRST_LABELS}
     for r in records:
         if not r.run.retried or r.run.first_answer is None:
             continue
-        o = out[set(r.run.first_answer.answer) == reachable[r.question_id]]
-        right = answered(r) and matches_graph(r, reachable)
-        passed = answered(r) and bool(r.verify_passed)
+        first = set(r.run.first_answer.answer)
+        key = "empty" if not first else "right" if first == reachable[r.question_id] else "wrong"
+        o = out[key]
         o.n += 1
-        o.passed += passed
-        o.passed_right += passed and right
-        o.now_right += right
-        o.failed += r.failure is not None
-    return [out[True], out[False]]
+        if not answered(r):
+            o.gave_up += 1
+            o.gave_up_no_budget += r.n_tool_calls >= MAX_TOOL_CALLS
+            continue
+        verdict = "verified" if r.verify_passed else "rejected"
+        field = f"{verdict}_{'right' if matches_graph(r, reachable) else 'wrong'}"
+        setattr(o, field, getattr(o, field) + 1)
+    return out
+
+
+def dropped_answers(records: Sequence[RunRecord], reachable: dict[str, set[str]]) -> int:
+    """Verified answers that name nothing unsupported but leave out reachable entities."""
+    return sum(
+        1
+        for r in records
+        if answered(r) and r.verify_passed and set(r.predicted) < reachable[r.question_id]
+    )
 
 
 def summary_markdown(
@@ -120,15 +146,50 @@ def summary_markdown(
         "",
         "## What happened to the retried questions",
         "",
-        "| first answer | retried | verified after retry | ...and graph match | "
-        "graph match after retry | no valid answer |",
-        "|---|---|---|---|---|---|",
+        "Right: the answer matches the graph. Gave up: the second answer is empty or invalid.",
+        "",
+        "| first answer | retried | verified, right | verified, wrong | rejected, right | "
+        "rejected, wrong | gave up |",
+        "|---|---|---|---|---|---|---|",
     ]
-    for o in retry_outcomes(b1r, reachable):
-        label = "matched the graph" if o.first_right else "did not match"
+    outcomes = retry_outcomes(b1r, reachable)
+    for key, o in outcomes.items():
         lines.append(
-            f"| {label} | {o.n} | {o.passed} | {o.passed_right} | {o.now_right} | {o.failed} |"
+            f"| {FIRST_LABELS[key]} | {o.n} | {o.verified_right} | {o.verified_wrong} | "
+            f"{o.rejected_right} | {o.rejected_wrong} | {o.gave_up} |"
         )
+    first_right = outcomes["right"]
+    still_right = first_right.verified_right + first_right.rejected_right
+    verified_wrong = sum(o.verified_wrong for o in outcomes.values())
+    gave_up = sum(o.gave_up for o in outcomes.values())
+    no_budget = sum(o.gave_up_no_budget for o in outcomes.values())
+    notes = [
+        f"Of the {first_right.n} rejected answers that were right, {still_right} are still right "
+        "after the retry."
+    ]
+    if verified_wrong:
+        notes.append(
+            f"Verified but wrong: {verified_wrong}, of which "
+            f"{dropped_answers(b1r, reachable)} only leave out entities the graph supports."
+        )
+    if gave_up:
+        notes.append(f"Gave up: {gave_up}, of which {no_budget} had no tool calls left.")
+    lines += [
+        "",
+        " ".join(notes),
+        "",
+        "By template:",
+        "",
+        "| template | retried | verified, right | verified, wrong | gave up |",
+        "|---|---|---|---|---|",
+    ]
+    for template in sorted({r.template for r in b1r}):
+        parts = retry_outcomes([r for r in b1r if r.template == template], reachable).values()
+        cells = [
+            sum(getattr(o, field) for o in parts)
+            for field in ("n", "verified_right", "verified_wrong", "gave_up")
+        ]
+        lines.append(f"| {template} | " + " | ".join(map(str, cells)) + " |")
 
     def total(records: Sequence[RunRecord], field: str) -> int:
         return sum(getattr(r, field) for r in records)
