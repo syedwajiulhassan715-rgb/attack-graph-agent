@@ -1,0 +1,7 @@
+A checker compared your evidence with the graph and rejected it:
+{problems}
+You get one more try. Use the tools again if you need to, then call final_answer with a complete
+answer. Every answer needs a chain of cited triples from the question entity to it, with every hop
+included and each triple in the same head/tail order as in the tool results. If an answer is
+right but its evidence was incomplete, keep it and add the missing triples. Remove it only if
+the graph does not support it.

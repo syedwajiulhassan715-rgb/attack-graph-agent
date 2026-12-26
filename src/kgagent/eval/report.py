@@ -31,12 +31,21 @@ from kgagent.eval.metrics import (
     set_scores,
     wilson_interval,
 )
-from kgagent.eval.run import RAW_DIR, RESULTS_DIR, ROOT, RunRecord, answered, b2_rows
+from kgagent.eval.run import (
+    RAW_DIR,
+    RESULTS_DIR,
+    ROOT,
+    RunRecord,
+    answered,
+    b2_rows,
+    matches_graph,
+    reachable_answers,
+)
 from kgagent.gnn.score import GNNScorer
 from kgagent.graph.build import build_graph_from_file
 from kgagent.graph.split import split_uses_edges
 from kgagent.questions.generate import BUNDLE_PATH, MAX_ANSWERS, QUESTIONS_PATH, read_questions
-from kgagent.questions.templates import TEMPLATES, TEMPLATES_BY_NAME, follow_path
+from kgagent.questions.templates import TEMPLATES, follow_path
 
 SUMMARY_PATH = RESULTS_DIR / "summary.md"
 CURVES_PATH = RESULTS_DIR / "curves.json"  # data behind the figures
@@ -119,25 +128,6 @@ def gnn_evidence_score(record: RunRecord, scorer: GNNScorer) -> float:
 def has_wrong_entity(record: RunRecord) -> bool:
     """The answer asserts at least one entity that is not a true answer."""
     return bool(set(record.predicted) - set(record.gold))
-
-
-def reachable_answers(
-    questions: Sequence[Question], agent_graph: nx.MultiDiGraph
-) -> dict[str, set[str]]:
-    """Per question: the answers the agent's graph supports, i.e. without held-out edges."""
-    return {
-        q.id: follow_path(agent_graph, q.entity, TEMPLATES_BY_NAME[q.template].path)
-        for q in questions
-    }
-
-
-def matches_graph(record: RunRecord, reachable: dict[str, set[str]]) -> bool:
-    """The answer is exactly what the agent's graph supports.
-
-    Same as exact match on `complete` questions. On `incomplete` ones exact match needs an
-    edge the agent never saw, so this is the fair test of its reasoning.
-    """
-    return set(record.predicted) == reachable[record.question_id]
 
 
 Interval = tuple[float, float] | None

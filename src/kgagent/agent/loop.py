@@ -3,12 +3,16 @@
 The model submits its answer by calling the `final_answer` tool. The arguments must
 validate against `LLMAnswer`; an invalid answer gets exactly one re-ask, then the
 run counts as a failure. Nothing is repaired silently.
+
+B1R is B1 plus one retry: if the verifier rejects the answer, the agent sees why and
+answers once more, within the same tool budget.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,14 +22,17 @@ from kgagent.agent.llm import ChatClient, LLMResponse, Message
 from kgagent.agent.schema import AgentAnswer, LLMAnswer, Question, Triple
 from kgagent.graph.tools import TOOL_SPECS, GraphTools
 from kgagent.tracing.otel import mark_error, set_attributes, span
+from kgagent.verify.verifier import FailureCode, VerificationResult
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 MAX_TOOL_CALLS = 12
 # Hard stop on LLM round trips, so a model that keeps chatting cannot loop forever.
-MAX_LLM_CALLS = MAX_TOOL_CALLS + 4
+EXTRA_LLM_CALLS = 4
+MAX_LLM_CALLS = MAX_TOOL_CALLS + EXTRA_LLM_CALLS
+MAX_FEEDBACK_ITEMS = 20  # triples or entities listed per problem in the retry message
 FINAL_ANSWER = "final_answer"
 
-Baseline = Literal["B0", "B1"]
+Baseline = Literal["B0", "B1", "B1R"]
 Failure = Literal["invalid_output", "no_final_answer"]
 
 FINAL_ANSWER_SPEC: dict[str, Any] = {
@@ -89,6 +96,8 @@ class AgentRun(BaseModel):
     failure: Failure | None = None
     failure_detail: str | None = None
     reasked: bool = False
+    retried: bool = False  # B1R: the verifier rejected the first answer
+    first_answer: AgentAnswer | None = None  # that rejected answer
     n_llm_calls: int = 0
     n_tool_calls: int = 0
     n_rejected_tool_calls: int = 0  # provider rejected a malformed/unknown tool call
@@ -105,9 +114,12 @@ def load_prompt(name: str) -> str:
 
 def prompt_hash(baseline: Baseline) -> str:
     """Hash of everything that defines the prompt for a baseline (texts + tool specs)."""
-    system = "system_graph" if baseline == "B1" else "system_closed_book"
-    tools = [*TOOL_SPECS, FINAL_ANSWER_SPEC] if baseline == "B1" else [FINAL_ANSWER_SPEC]
-    texts = [load_prompt(name) for name in (system, "user", "reask", "nudge", "tool_rejected")]
+    system = "system_closed_book" if baseline == "B0" else "system_graph"
+    tools = [FINAL_ANSWER_SPEC] if baseline == "B0" else [*TOOL_SPECS, FINAL_ANSWER_SPEC]
+    names = [system, "user", "reask", "nudge", "tool_rejected"]
+    if baseline == "B1R":
+        names.append("verify_retry")
+    texts = [load_prompt(name) for name in names]
     parts = [*texts, json.dumps(tools)]
     return hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:12]
 
@@ -279,10 +291,52 @@ def _run_tool(convo: _Conversation, tools: GraphTools, call: dict[str, Any]) -> 
     convo.tool_result(call["id"], result)
 
 
-def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -> AgentRun:
-    """B1: tool-calling loop over the agent graph."""
+def retry_message(result: VerificationResult, tools: GraphTools) -> str:
+    """Tell the model what the verifier rejected, in ATT&CK IDs.
+
+    Only talks about what the model itself wrote. In particular a broken chain does not
+    say which relation or type was expected next: that would hand over the template path.
+    """
+
+    def ext(node: str) -> str:
+        return tools.to_external(node) if node in tools.graph else node
+
+    def listing(items: list[str]) -> str:
+        extra = len(items) - MAX_FEEDBACK_ITEMS
+        return ", ".join(items[:MAX_FEEDBACK_ITEMS]) + (f" and {extra} more" if extra > 0 else "")
+
+    problems = []
+    for reason in result.reasons:
+        triples = listing([f"({ext(t.head)}, {t.relation}, {ext(t.tail)})" for t in reason.triples])
+        entities = listing([ext(e) for e in reason.entities])
+        problems.append(
+            {
+                FailureCode.EMPTY_EVIDENCE: "You gave answers but cited no triples.",
+                FailureCode.MISSING_TRIPLE: f"These triples are not in the graph: {triples}.",
+                FailureCode.WRONG_RELATION: "These triples are real but do not belong to a "
+                f"chain that answers the question: {triples}.",
+                FailureCode.BROKEN_CHAIN: "The cited triples do not form a complete chain "
+                "from the question entity; at least one hop is missing.",
+                FailureCode.ANSWER_NOT_REACHED: "No complete chain of cited triples leads to "
+                f"these answers: {entities}.",
+            }[reason.code]
+        )
+    return load_prompt("verify_retry").format(problems="\n".join(f"- {p}" for p in problems))
+
+
+def run_graph_agent(
+    question: Question,
+    tools: GraphTools,
+    client: ChatClient,
+    check: Callable[[AgentRun], VerificationResult | None] | None = None,
+) -> AgentRun:
+    """B1: tool-calling loop over the agent graph. With `check` it is B1R: one retry."""
+    baseline: Baseline = "B1R" if check else "B1"
     run = AgentRun(
-        question_id=question.id, baseline="B1", model=client.model, prompt_hash=prompt_hash("B1")
+        question_id=question.id,
+        baseline=baseline,
+        model=client.model,
+        prompt_hash=prompt_hash(baseline),
     )
     convo = _Conversation(
         client,
@@ -292,10 +346,37 @@ def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -
             {"role": "user", "content": load_prompt("user").format(question=question.text)},
         ],
     )
+    _answer_loop(convo, tools)
+    if check is None or run.answer is None:
+        return run
+    result = check(run)
+    if result is None or result.passed:
+        return run
+
+    run.retried = True
+    run.first_answer, run.answer, run.raw_answer = run.answer, None, None
+    run.reasked = False  # the second answer gets its own re-ask
+    feedback = retry_message(result, tools)
+    # Every tool call needs a reply, also those the model sent along with final_answer.
+    last = max(i for i, m in enumerate(convo.messages) if m["role"] == "assistant")
+    replied = {m["tool_call_id"] for m in convo.messages[last + 1 :] if m["role"] == "tool"}
+    for call in convo.messages[last]["tool_calls"]:
+        if call["id"] not in replied:
+            is_final = call["function"]["name"] == FINAL_ANSWER
+            convo.tool_result(call["id"], feedback if is_final else {"error": "not executed"})
+    _answer_loop(convo, tools)
+    return run
+
+
+def _answer_loop(convo: _Conversation, tools: GraphTools) -> None:
+    """Let the model call tools until it submits a final answer or fails."""
+    run = convo.run
     all_tools = [*TOOL_SPECS, FINAL_ANSWER_SPEC]
     force_final = False
+    max_calls = MAX_TOOL_CALLS - run.n_tool_calls + EXTRA_LLM_CALLS
+    last_call = run.n_llm_calls + max_calls
 
-    while run.n_llm_calls < MAX_LLM_CALLS:
+    while run.n_llm_calls < last_call:
         open_tools = run.n_tool_calls < MAX_TOOL_CALLS and not force_final
         with span("agent.step", {"step": run.n_llm_calls + 1, "step.forced_final": not open_tools}):
             response = convo.ask(
@@ -310,7 +391,7 @@ def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -
                 # re-ask forces the final_answer tool.
                 if run.reasked:
                     run.failure, run.failure_detail = "invalid_output", "no tool call"
-                    return run
+                    return
                 run.reasked = True
                 force_final = True
                 convo.messages.append({"role": "user", "content": load_prompt("nudge").strip()})
@@ -319,13 +400,12 @@ def run_graph_agent(question: Question, tools: GraphTools, client: ChatClient) -
                 name = call["function"]["name"]
                 if name == FINAL_ANSWER:
                     if convo.handle_final(call, tools):
-                        return run
+                        return
                     continue
                 _run_tool(convo, tools, call)
 
     run.failure = "no_final_answer"
-    run.failure_detail = f"no valid final_answer within {MAX_LLM_CALLS} LLM calls"
-    return run
+    run.failure_detail = f"no valid final_answer within {max_calls} LLM calls"
 
 
 def run_closed_book(question: Question, tools: GraphTools, client: ChatClient) -> AgentRun:
@@ -359,8 +439,16 @@ def run_closed_book(question: Question, tools: GraphTools, client: ChatClient) -
 
 
 def run_baseline(
-    baseline: Baseline, question: Question, tools: GraphTools, client: ChatClient
+    baseline: Baseline,
+    question: Question,
+    tools: GraphTools,
+    client: ChatClient,
+    check: Callable[[AgentRun], VerificationResult | None] | None = None,
 ) -> AgentRun:
+    if baseline == "B1R":
+        if check is None:
+            raise ValueError("B1R needs a verifier check")
+        return run_graph_agent(question, tools, client, check)
     if baseline == "B1":
         return run_graph_agent(question, tools, client)
     return run_closed_book(question, tools, client)

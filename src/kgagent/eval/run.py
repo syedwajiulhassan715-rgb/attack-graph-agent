@@ -26,6 +26,7 @@ from kgagent.graph.build import build_graph_from_file
 from kgagent.graph.split import split_uses_edges
 from kgagent.graph.tools import GraphTools
 from kgagent.questions.generate import BUNDLE_PATH, QUESTIONS_PATH, read_questions
+from kgagent.questions.templates import TEMPLATES_BY_NAME, follow_path
 from kgagent.tracing.otel import mark_error, set_attributes, setup_tracing, shutdown_tracing, span
 from kgagent.verify.verifier import FailureCode, VerificationResult, verify
 
@@ -168,7 +169,13 @@ def answer_question(
             "model": client.model,
         },
     ) as root:
-        run = run_baseline(baseline, question, tools, client)
+        run = run_baseline(
+            baseline,
+            question,
+            tools,
+            client,
+            check=lambda r: traced_verify(question, r, agent_graph),
+        )
         record = score_run(question, run, agent_graph, heldout)
 
         def ext(stix_id: str) -> str:
@@ -187,6 +194,7 @@ def answer_question(
                 "reasoning": run.answer.reasoning if run.answer else None,
                 "failure": record.failure,
                 "failure_detail": run.failure_detail,
+                "retried": run.retried,
                 "eval.precision": record.precision,
                 "eval.recall": record.recall,
                 "eval.f1": record.f1,
@@ -293,17 +301,41 @@ def answered(record: RunRecord) -> bool:
     return record.failure is None and bool(record.predicted)
 
 
-def b2_rows(records: Sequence[RunRecord]) -> list[dict[str, object]]:
-    """B2 = B1 + verifier: answers that fail verification become abstentions."""
+def reachable_answers(
+    questions: Sequence[Question], agent_graph: nx.MultiDiGraph
+) -> dict[str, set[str]]:
+    """Per question: the answers the agent's graph supports, i.e. without held-out edges."""
+    return {
+        q.id: follow_path(agent_graph, q.entity, TEMPLATES_BY_NAME[q.template].path)
+        for q in questions
+    }
+
+
+def matches_graph(record: RunRecord, reachable: dict[str, set[str]]) -> bool:
+    """The answer is exactly what the agent's graph supports.
+
+    Same as exact match on `complete` questions. On `incomplete` ones exact match needs an
+    edge the agent never saw, so this is the fair test of its reasoning.
+    """
+    return set(record.predicted) == reachable[record.question_id]
+
+
+def b2_rows(
+    records: Sequence[RunRecord], source: str = "B1", name: str = "B2"
+) -> list[dict[str, object]]:
+    """B2 = B1 + verifier: answers that fail verification become abstentions.
+
+    With source B1R and name B2R: the same gate after the verifier-guided retry.
+    """
     rows = []
     for r in records:
-        if r.baseline != "B1":
+        if r.baseline != source:
             continue
         keep = answered(r) and bool(r.verify_passed)
         rows.append(
             {
                 **r.model_dump(exclude={"run"}),
-                "baseline": "B2",
+                "baseline": name,
                 "abstained": not keep,
                 "precision": r.precision if keep else 0.0,
                 "recall": r.recall if keep else 0.0,
@@ -379,7 +411,7 @@ def verification_sections(records: Sequence[RunRecord]) -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baselines", nargs="+", default=["B0", "B1"], choices=["B0", "B1"])
+    parser.add_argument("--baselines", nargs="+", default=["B0", "B1"], choices=["B0", "B1", "B1R"])
     parser.add_argument("--n", type=int, default=50, help="questions (stratified sample)")
     parser.add_argument("--all", action="store_true", help="run every question (ignores --n)")
     parser.add_argument("--seed", type=int, default=0)

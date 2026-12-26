@@ -10,12 +10,15 @@ from kgagent.agent.loop import (
     MAX_TOOL_CALLS,
     parse_final_answer,
     prompt_hash,
+    retry_message,
+    run_baseline,
     run_closed_book,
     run_graph_agent,
     to_agent_answer,
 )
 from kgagent.agent.schema import LLMAnswer, Question, Triple
 from kgagent.graph.tools import GraphTools
+from kgagent.verify.verifier import verify
 
 QUESTION = Question(
     id="group_techniques--G0001",
@@ -282,3 +285,102 @@ def test_closed_book_rejected_then_ok(tools):
 def test_closed_book_rejected_twice_fails(tools):
     run = run_closed_book(QUESTION, tools, FakeClient([rejected(), rejected()]))
     assert run.failure == "invalid_output" and "commentary" in run.failure_detail
+
+
+# --- B1R: one retry when the verifier rejects the answer ----------------------
+
+NO_EVIDENCE = {**GOOD_FINAL, "evidence": []}
+
+
+def checker(graph):
+    return lambda run: verify(QUESTION, run.answer, graph)
+
+
+def test_verified_answer_is_not_retried(tools, mini_graph):
+    client = FakeClient([reply(tool_call("final_answer", GOOD_FINAL))])
+    run = run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    assert run.baseline == "B1R" and not run.retried and run.first_answer is None
+    assert run.answer.answer == ["attack-pattern--t1"]
+
+
+def test_rejected_answer_gets_the_reasons_and_one_retry(tools, mini_graph):
+    client = FakeClient(
+        [
+            reply(tool_call("final_answer", NO_EVIDENCE, "c1")),
+            reply(tool_call("final_answer", GOOD_FINAL, "c2")),
+        ]
+    )
+    run = run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    assert run.retried and run.failure is None
+    assert run.first_answer.evidence == [] and len(run.answer.evidence) == 1
+    feedback = client.requests[1]["messages"][-1]
+    assert feedback["role"] == "tool" and feedback["tool_call_id"] == "c1"
+    assert "cited no triples" in feedback["content"]
+
+
+def test_only_one_retry(tools, mini_graph):
+    client = FakeClient([reply(tool_call("final_answer", NO_EVIDENCE)) for _ in range(2)])
+    run = run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    assert run.n_llm_calls == 2 and run.retried
+    assert run.answer.evidence == []  # still rejected, kept as is
+
+
+def test_retry_with_invalid_output_is_a_failure(tools, mini_graph):
+    bad = {**GOOD_FINAL, "confidence": 1.7}
+    client = FakeClient([reply(tool_call("final_answer", a)) for a in (NO_EVIDENCE, bad, bad)])
+    run = run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    assert run.failure == "invalid_output"
+    # The rejected first answer must not come back as the result.
+    assert run.answer is None and run.first_answer is not None
+
+
+def test_retry_replies_to_every_tool_call(tools, mini_graph):
+    client = FakeClient(
+        [
+            reply(
+                tool_call("final_answer", NO_EVIDENCE, "c1"),
+                tool_call("find_entity", {"query": "Alpha"}, "c2"),
+            ),
+            reply(tool_call("final_answer", GOOD_FINAL, "c3")),
+        ]
+    )
+    run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    messages = client.requests[1]["messages"]
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["c1", "c2"]
+
+
+def test_retry_shares_the_tool_budget(tools, mini_graph):
+    calls = [
+        reply(tool_call("find_entity", {"query": "Alpha"}, f"c{i}")) for i in range(MAX_TOOL_CALLS)
+    ]
+    client = FakeClient(
+        [
+            *calls,
+            reply(tool_call("final_answer", NO_EVIDENCE)),
+            reply(tool_call("final_answer", GOOD_FINAL)),
+        ]
+    )
+    run = run_graph_agent(QUESTION, tools, client, checker(mini_graph))
+    assert run.n_tool_calls == MAX_TOOL_CALLS and run.answer.evidence
+    # No budget left, so the retry can only answer.
+    assert [t["function"]["name"] for t in client.requests[-1]["tools"]] == ["final_answer"]
+
+
+def test_retry_message_does_not_give_away_the_path(tools, mini_graph):
+    question = QUESTION.model_copy(update={"template": "group_technique_mitigations", "hops": 2})
+    raw = LLMAnswer.model_validate({**GOOD_FINAL, "answer": ["M1000"]})
+    result = verify(question, to_agent_answer(raw, tools), mini_graph)
+    assert "BROKEN_CHAIN" in result.codes
+    text = retry_message(result, tools)
+    assert "M1000" in text and "at least one hop is missing" in text
+    assert "mitigates" not in text and "Mitigation" not in text
+    assert "--" not in text  # ATT&CK IDs only, no STIX IDs
+
+
+def test_b1r_needs_a_check(tools):
+    with pytest.raises(ValueError, match="verifier check"):
+        run_baseline("B1R", QUESTION, tools, FakeClient([]))
+
+
+def test_b1r_prompt_hash_differs_and_b1_is_unchanged():
+    assert prompt_hash("B1R") != prompt_hash("B1")
