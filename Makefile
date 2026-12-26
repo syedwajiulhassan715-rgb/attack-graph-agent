@@ -13,7 +13,8 @@ questions:
 	uv run python -m kgagent.questions.generate
 
 pilot:
-	uv run python -m kgagent.eval.run --n 50 --tag pilot
+	uv run python -m kgagent.eval.run --baselines B0 B1 B1R --n 50 --tag pilot
+	uv run python -m kgagent.eval.retry --tag pilot
 
 jaeger:
 	docker compose up -d jaeger
